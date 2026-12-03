@@ -2,12 +2,6 @@
 name: Apply Vendor Sandbox Migration
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - '.github/workflows/apply-vendor-sandbox-migration.yml'
-
   workflow_dispatch:
 
 permissions:
@@ -15,17 +9,16 @@ permissions:
 
 jobs:
   migrate:
-    name: Verify Cloudflare Sandbox D1
+    name: Apply Migration to Cloudflare D1 Sandbox
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Sandbox Migration Status
-        uses: cloudflare/wrangler-action@v4
+      - name: Apply database migration
+        uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: "4"
-          command: d1 migrations list sweet-edge-sandbox-orders --remote --env sandbox
+          accountId: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          command: d1 migrations apply sweet-edge-sandbox-orders --remote --env sandbox

@@ -1,41 +1,51 @@
 
-const CORS_HEADERS = {
-  "Access-Control-Allow-Origin": "*",
+const CORS_HEADERS_BASE = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Access-Control-Max-Age": "86400",
 };
 
-function json(data, status = 200) {
+const SESSION_HOURS_DEFAULT = 24;
+const PBKDF2_ITERATIONS = 210000;
+
+function corsHeaders(request, env) {
+  const origin = request.headers.get("Origin");
+  const allowed = env.APP_ORIGIN || "";
+
+  return {
+    ...CORS_HEADERS_BASE,
+    "Access-Control-Allow-Origin":
+      origin && origin === allowed ? origin : allowed,
+    "Vary": "Origin",
+  };
+}
+
+function json(data, status = 200, headers = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
-      ...CORS_HEADERS,
       "Content-Type": "application/json",
+      ...headers,
     },
   });
 }
 
-function error(message, status = 400) {
-  return json({ success: false, error: message }, status);
+function fail(message, status = 400, headers = {}) {
+  return json({ success: false, error: message }, status, headers);
 }
 
-function makeId(prefix) {
+function id(prefix) {
   return `${prefix}_${crypto.randomUUID()}`;
 }
 
-function makeNumber(prefix) {
+function number(prefix) {
   const stamp = new Date().toISOString()
     .replace(/[-:TZ.]/g, "")
     .slice(0, 14);
-
-  const random = crypto.randomUUID()
-    .slice(0, 6)
-    .toUpperCase();
-
-  return `${prefix}-${stamp}-${random}`;
+  return `${prefix}-${stamp}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
 }
 
-async function readJson(request) {
+async function bodyJson(request) {
   try {
     return await request.json();
   } catch {
@@ -43,41 +53,80 @@ async function readJson(request) {
   }
 }
 
-function isAuthorized(request, env) {
-  const token = env.VENDOR_ADMIN_TOKEN;
-
-  if (!token) return false;
-
-  return (
-    request.headers.get("Authorization") === `Bearer ${token}`
-  );
+function bytesToHex(bytes) {
+  return [...new Uint8Array(bytes)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
 }
 
-async function audit(
-  db,
-  action,
-  entityType,
-  entityId,
-  vendorId = null,
-  details = {}
-) {
-  await db.prepare(`
-    INSERT INTO vendor_audit_log (
-      vendor_id,
-      actor_user_id,
-      action,
-      entity_type,
-      entity_id,
-      details_json
-    )
-    VALUES (?, NULL, ?, ?, ?, ?)
-  `).bind(
-    vendorId,
-    action,
-    entityType,
-    entityId,
-    JSON.stringify(details)
-  ).run();
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function randomToken() {
+  return bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+}
+
+async function sha256(value) {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value)
+  );
+  return bytesToHex(digest);
+}
+
+async function passwordHash(password, saltHex = null) {
+  const salt = saltHex
+    ? hexToBytes(saltHex)
+    : crypto.getRandomValues(new Uint8Array(16));
+
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"]
+  );
+
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: "PBKDF2",
+      salt,
+      iterations: PBKDF2_ITERATIONS,
+      hash: "SHA-256",
+    },
+    key,
+    256
+  );
+
+  return `pbkdf2_sha256$${PBKDF2_ITERATIONS}$${bytesToHex(salt)}$${bytesToHex(bits)}`;
+}
+
+async function verifyPassword(password, stored) {
+  if (!stored || !stored.startsWith("pbkdf2_sha256$")) return false;
+
+  const parts = stored.split("$");
+  if (parts.length !== 4) return false;
+
+  const [, iterations, salt, expected] = parts;
+  if (Number(iterations) !== PBKDF2_ITERATIONS) return false;
+
+  const actual = await passwordHash(password, salt);
+  return actual.split("$")[3] === expected;
+}
+
+function bearer(request) {
+  const value = request.headers.get("Authorization") || "";
+  return value.startsWith("Bearer ") ? value.slice(7).trim() : "";
+}
+
+function validEmail(value) {
+  return typeof value === "string" &&
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
 function validMoney(value) {
@@ -88,714 +137,558 @@ function validQuantity(value) {
   return Number.isInteger(value) && value >= 1;
 }
 
-async function getVendor(db, vendorId) {
-  return db.prepare(`
-    SELECT id, business_name, account_status
-    FROM vendors
+function sessionHours(env) {
+  const parsed = Number(env.SESSION_TTL_HOURS || SESSION_HOURS_DEFAULT);
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 720
+    ? parsed
+    : SESSION_HOURS_DEFAULT;
+}
+
+async function audit(db, action, entityType, entityId, vendorId, actorId, details = {}) {
+  await db.prepare(`
+    INSERT INTO vendor_audit_log
+      (vendor_id, actor_user_id, action, entity_type, entity_id, details_json)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).bind(
+    vendorId || null,
+    actorId || null,
+    action,
+    entityType,
+    entityId,
+    JSON.stringify(details)
+  ).run();
+}
+
+async function createSession(db, accountId, env) {
+  const token = randomToken();
+  const tokenHash = await sha256(token);
+  const expires = new Date(
+    Date.now() + sessionHours(env) * 60 * 60 * 1000
+  ).toISOString();
+
+  await db.prepare(`
+    INSERT INTO platform_sessions
+      (id, account_id, token_hash, expires_at)
+    VALUES (?, ?, ?, ?)
+  `).bind(id("session"), accountId, tokenHash, expires).run();
+
+  return { token, expires_at: expires };
+}
+
+async function currentAccount(request, db) {
+  const token = bearer(request);
+  if (!token) return null;
+
+  const tokenHash = await sha256(token);
+
+  const account = await db.prepare(`
+    SELECT
+      a.id,
+      a.vendor_id,
+      a.email,
+      a.display_name,
+      a.role,
+      a.account_status,
+      s.id AS session_id,
+      s.expires_at
+    FROM platform_sessions s
+    JOIN platform_accounts a ON a.id = s.account_id
+    WHERE s.token_hash = ?
+      AND s.expires_at > CURRENT_TIMESTAMP
+      AND a.account_status = 'active'
+    LIMIT 1
+  `).bind(tokenHash).first();
+
+  if (!account) return null;
+
+  await db.prepare(`
+    UPDATE platform_sessions
+    SET last_seen_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `).bind(vendorId).first();
+  `).bind(account.session_id).run();
+
+  return account;
 }
 
-// ----------------------------------------------------------
-// PRICING HELPERS
-// ----------------------------------------------------------
+function requireRole(account, roles) {
+  return Boolean(account && roles.includes(account.role));
+}
 
-async function getVendorProductPricing(db, vendorId, productId) {
-  const basePrice = await db.prepare(`
-    SELECT
-      unit_price_cents,
-      minimum_quantity
+async function getProductPrice(db, vendorId, product, quantity) {
+  const base = await db.prepare(`
+    SELECT unit_price_cents, minimum_quantity
     FROM vendor_product_prices
-    WHERE vendor_id = ?
-      AND product_id = ?
-  `).bind(vendorId, productId).first();
+    WHERE vendor_id = ? AND product_id = ?
+  `).bind(vendorId, product.id).first();
 
-  const tiers = await db.prepare(`
-    SELECT
-      minimum_quantity,
-      unit_price_cents
+  const { results: tiers } = await db.prepare(`
+    SELECT minimum_quantity, unit_price_cents
     FROM vendor_product_price_tiers
-    WHERE vendor_id = ?
-      AND product_id = ?
+    WHERE vendor_id = ? AND product_id = ?
     ORDER BY minimum_quantity ASC
-  `).bind(vendorId, productId).all();
+  `).bind(vendorId, product.id).all();
 
-  return {
-    basePrice,
-    tiers: tiers.results || [],
-  };
-}
+  const minimum = base?.minimum_quantity ?? product.minimum_quantity;
 
-async function resolveVendorPrice(
-  db,
-  vendorId,
-  product,
-  quantity
-) {
-  const pricing = await getVendorProductPricing(
-    db,
-    vendorId,
-    product.id
-  );
-
-  const minimumQuantity =
-    pricing.basePrice?.minimum_quantity ??
-    product.minimum_quantity;
-
-  if (quantity < minimumQuantity) {
-    throw new Error(
-      `${product.product_name} requires a minimum quantity of ${minimumQuantity}`
-    );
+  if (quantity < minimum) {
+    throw new Error(`${product.product_name} minimum order quantity is ${minimum}.`);
   }
 
-  // The highest eligible quantity tier takes priority.
-  const eligibleTiers = pricing.tiers.filter(
+  const eligible = (tiers || []).filter(
     (tier) => quantity >= tier.minimum_quantity
   );
 
-  if (eligibleTiers.length > 0) {
-    const selectedTier = eligibleTiers[
-      eligibleTiers.length - 1
-    ];
-
+  if (eligible.length) {
+    const tier = eligible[eligible.length - 1];
     return {
-      unit_price_cents: selectedTier.unit_price_cents,
-      minimum_quantity: minimumQuantity,
+      unit_price_cents: tier.unit_price_cents,
       pricing_source: "volume_tier",
-      tier_minimum_quantity: selectedTier.minimum_quantity,
+      minimum_quantity: minimum,
+      tier_minimum_quantity: tier.minimum_quantity,
     };
   }
 
-  if (pricing.basePrice) {
+  if (base) {
     return {
-      unit_price_cents: pricing.basePrice.unit_price_cents,
-      minimum_quantity: minimumQuantity,
+      unit_price_cents: base.unit_price_cents,
       pricing_source: "vendor_negotiated",
+      minimum_quantity: minimum,
       tier_minimum_quantity: null,
     };
   }
 
   return {
     unit_price_cents: product.unit_price_cents,
-    minimum_quantity: product.minimum_quantity,
     pricing_source: "standard_wholesale",
+    minimum_quantity: product.minimum_quantity,
     tier_minimum_quantity: null,
   };
 }
 
-// ----------------------------------------------------------
-// MAIN REQUEST HANDLER
-// ----------------------------------------------------------
-
-async function handleRequest(request, env) {
+async function route(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, "") || "/";
   const method = request.method.toUpperCase();
-
-  if (method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: CORS_HEADERS,
-    });
-  }
-
-  if (!env.DB) {
-    return error("D1 database binding DB is missing", 500);
-  }
-
+  const headers = corsHeaders(request, env);
   const db = env.DB;
 
-  // --------------------------------------------------------
-  // PUBLIC HEALTH CHECK
-  // --------------------------------------------------------
+  if (method === "OPTIONS") {
+    return new Response(null, { status: 204, headers });
+  }
+
+  if (!db) return fail("D1 database binding DB is missing.", 500, headers);
 
   if (method === "GET" && path === "/api/health") {
     try {
-      const result = await db.prepare(
-        "SELECT 1 AS connected"
-      ).first();
-
+      await db.prepare("SELECT 1").first();
       return json({
         success: true,
-        service: "sweet-edge-vendor-api",
-        database: result?.connected === 1
-          ? "connected"
-          : "unknown",
+        service: "Sweet Edge Vendor API",
+        database: "connected",
         environment: "sandbox",
-        timestamp: new Date().toISOString(),
-      });
+      }, 200, headers);
     } catch {
-      return error("Database connection failed", 500);
+      return fail("Database connection failed.", 500, headers);
     }
   }
 
-  // All other routes require the server-side admin token.
-  if (!isAuthorized(request, env)) {
-    return error(
-      "Unauthorized. Valid admin token required.",
-      401
-    );
+  // --------------------------------------------------------
+  // AUTH: ADMIN BOOTSTRAP
+  // One-time setup, protected by VENDOR_ADMIN_TOKEN.
+  // --------------------------------------------------------
+
+  if (method === "POST" && path === "/api/auth/bootstrap-admin") {
+    if (!env.VENDOR_ADMIN_TOKEN ||
+        request.headers.get("Authorization") !== `Bearer ${env.VENDOR_ADMIN_TOKEN}`) {
+      return fail("Unauthorized.", 401, headers);
+    }
+
+    const existing = await db.prepare(`
+      SELECT id FROM platform_accounts
+      WHERE role = 'platform_admin'
+      LIMIT 1
+    `).first();
+
+    if (existing) {
+      return fail("A platform admin already exists.", 409, headers);
+    }
+
+    const body = await bodyJson(request);
+
+    if (!validEmail(body?.email) ||
+        typeof body.password !== "string" ||
+        body.password.length < 12) {
+      return fail("A valid email and password of at least 12 characters are required.", 400, headers);
+    }
+
+    const accountId = id("account");
+    const hash = await passwordHash(body.password);
+
+    await db.prepare(`
+      INSERT INTO platform_accounts
+        (id, vendor_id, email, password_hash, display_name, role, account_status)
+      VALUES (?, NULL, ?, ?, ?, 'platform_admin', 'active')
+    `).bind(
+      accountId,
+      body.email.trim().toLowerCase(),
+      hash,
+      body.display_name || "Sweet Edge Admin"
+    ).run();
+
+    await audit(db, "admin_bootstrapped", "platform_account", accountId, null, accountId);
+
+    return json({
+      success: true,
+      message: "Platform administrator created. Remove or rotate the bootstrap token after setup.",
+    }, 201, headers);
   }
 
   // --------------------------------------------------------
-  // VENDORS
+  // AUTH: VENDOR REGISTRATION
+  // Creates pending vendor and pending vendor_admin account.
   // --------------------------------------------------------
 
-  if (path === "/api/vendors" && method === "GET") {
-    const { results } = await db.prepare(`
+  if (method === "POST" && path === "/api/auth/register") {
+    const body = await bodyJson(request);
+
+    if (!body?.business_name?.trim() ||
+        !body?.primary_contact?.trim() ||
+        !validEmail(body?.email) ||
+        typeof body.password !== "string" ||
+        body.password.length < 12) {
+      return fail("Business name, contact name, valid email, and a password of at least 12 characters are required.", 400, headers);
+    }
+
+    const email = body.email.trim().toLowerCase();
+
+    const existing = await db.prepare(`
+      SELECT id FROM platform_accounts WHERE email = ?
+    `).bind(email).first();
+
+    if (existing) return fail("An account with this email already exists.", 409, headers);
+
+    const slug = (body.slug || body.business_name)
+      .toLowerCase()
+      .trim()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+
+    const vendorId = id("vendor");
+    const accountId = id("account");
+    const hash = await passwordHash(body.password);
+
+    try {
+      await db.batch([
+        db.prepare(`
+          INSERT INTO vendors (
+            id, business_name, slug, primary_contact, email,
+            phone, website, business_type, billing_address,
+            billing_city, billing_state, billing_zip,
+            account_status, notes
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+        `).bind(
+          vendorId,
+          body.business_name.trim(),
+          `${slug}-${crypto.randomUUID().slice(0, 5)}`,
+          body.primary_contact.trim(),
+          email,
+          body.phone || null,
+          body.website || null,
+          body.business_type || "other",
+          body.billing_address || null,
+          body.billing_city || null,
+          body.billing_state || null,
+          body.billing_zip || null,
+          body.notes || null
+        ),
+        db.prepare(`
+          INSERT INTO platform_accounts (
+            id, vendor_id, email, password_hash, display_name,
+            role, account_status
+          )
+          VALUES (?, ?, ?, ?, ?, 'vendor_admin', 'pending')
+        `).bind(
+          accountId,
+          vendorId,
+          email,
+          hash,
+          body.primary_contact.trim()
+        ),
+        db.prepare(`
+          INSERT INTO vendor_audit_log (
+            vendor_id, actor_user_id, action,
+            entity_type, entity_id, details_json
+          )
+          VALUES (?, NULL, 'vendor_registration_submitted',
+            'vendor', ?, '{}')
+        `).bind(vendorId, vendorId),
+      ]);
+
+      return json({
+        success: true,
+        message: "Registration received. Your account will be available after Sweet Edge approval.",
+        vendor_id: vendorId,
+      }, 201, headers);
+    } catch (err) {
+      return fail(err.message || "Registration could not be completed.", 400, headers);
+    }
+  }
+
+  // --------------------------------------------------------
+  // AUTH: LOGIN
+  // --------------------------------------------------------
+
+  if (method === "POST" && path === "/api/auth/login") {
+    const body = await bodyJson(request);
+    const email = String(body?.email || "").trim().toLowerCase();
+
+    if (!validEmail(email) || typeof body?.password !== "string") {
+      return fail("Email and password are required.", 400, headers);
+    }
+
+    const recent = await db.prepare(`
+      SELECT COUNT(*) AS attempts
+      FROM platform_login_attempts
+      WHERE email = ?
+        AND attempted_at >= datetime('now', '-15 minutes')
+        AND was_successful = 0
+    `).bind(email).first();
+
+    if ((recent?.attempts || 0) >= 8) {
+      return fail("Too many unsuccessful attempts. Try again later.", 429, headers);
+    }
+
+    const account = await db.prepare(`
       SELECT *
-      FROM vendors
-      ORDER BY created_at DESC
+      FROM platform_accounts
+      WHERE email = ?
+      LIMIT 1
+    `).bind(email).first();
+
+    const valid = account &&
+      account.account_status === "active" &&
+      await verifyPassword(body.password, account.password_hash);
+
+    await db.prepare(`
+      INSERT INTO platform_login_attempts
+        (id, email, was_successful)
+      VALUES (?, ?, ?)
+    `).bind(id("attempt"), email, valid ? 1 : 0).run();
+
+    if (!valid) {
+      return fail("Email or password is incorrect, or the account is not active.", 401, headers);
+    }
+
+    const session = await createSession(db, account.id, env);
+
+    await db.prepare(`
+      UPDATE platform_accounts
+      SET last_login_at = CURRENT_TIMESTAMP,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(account.id).run();
+
+    return json({
+      success: true,
+      token: session.token,
+      expires_at: session.expires_at,
+      account: {
+        id: account.id,
+        vendor_id: account.vendor_id,
+        email: account.email,
+        display_name: account.display_name,
+        role: account.role,
+      },
+    }, 200, headers);
+  }
+
+  // --------------------------------------------------------
+  // AUTH: LOGOUT AND CURRENT USER
+  // --------------------------------------------------------
+
+  if (method === "POST" && path === "/api/auth/logout") {
+    const token = bearer(request);
+    if (token) {
+      await db.prepare(`
+        DELETE FROM platform_sessions WHERE token_hash = ?
+      `).bind(await sha256(token)).run();
+    }
+    return json({ success: true }, 200, headers);
+  }
+
+  const account = await currentAccount(request, db);
+
+  if (method === "GET" && path === "/api/auth/me") {
+    if (!account) return fail("Authentication required.", 401, headers);
+
+    let vendor = null;
+    if (account.vendor_id) {
+      vendor = await db.prepare(`
+        SELECT id, business_name, slug, account_status
+        FROM vendors WHERE id = ?
+      `).bind(account.vendor_id).first();
+    }
+
+    return json({
+      success: true,
+      account: {
+        id: account.id,
+        vendor_id: account.vendor_id,
+        email: account.email,
+        display_name: account.display_name,
+        role: account.role,
+      },
+      vendor,
+    }, 200, headers);
+  }
+
+  if (!account) return fail("Authentication required.", 401, headers);
+
+  const isAdmin = account.role === "platform_admin";
+  const isVendor = ["vendor_admin", "vendor_staff"].includes(account.role);
+
+  // --------------------------------------------------------
+  // ADMIN: VENDOR MANAGEMENT
+  // --------------------------------------------------------
+
+  if (path === "/api/admin/vendors" && method === "GET") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const { results } = await db.prepare(`
+      SELECT
+        v.*,
+        (SELECT COUNT(*) FROM platform_accounts a WHERE a.vendor_id = v.id) AS user_count
+      FROM vendors v
+      ORDER BY v.created_at DESC
     `).all();
 
-    return json({
-      success: true,
-      vendors: results,
-    });
+    return json({ success: true, vendors: results }, 200, headers);
   }
 
-  if (path === "/api/vendors" && method === "POST") {
-    const body = await readJson(request);
+  const adminVendorMatch = path.match(/^\/api\/admin\/vendors\/([^/]+)$/);
 
-    if (!body?.business_name || !body?.slug) {
-      return error("business_name and slug are required");
-    }
+  if (adminVendorMatch && method === "PATCH") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
 
-    const id = makeId("vendor");
-
-    try {
-      await db.prepare(`
-        INSERT INTO vendors (
-          id, business_name, slug, primary_contact, email, phone,
-          website, business_type, billing_address, billing_city,
-          billing_state, billing_zip, account_status, notes
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        id,
-        body.business_name.trim(),
-        body.slug.trim().toLowerCase(),
-        body.primary_contact || null,
-        body.email || null,
-        body.phone || null,
-        body.website || null,
-        body.business_type || "other",
-        body.billing_address || null,
-        body.billing_city || null,
-        body.billing_state || null,
-        body.billing_zip || null,
-        body.account_status || "pending",
-        body.notes || null
-      ).run();
-
-      await audit(
-        db,
-        "vendor_created",
-        "vendor",
-        id,
-        id,
-        { business_name: body.business_name }
-      );
-
-      const vendor = await db.prepare(
-        "SELECT * FROM vendors WHERE id = ?"
-      ).bind(id).first();
-
-      return json({ success: true, vendor }, 201);
-    } catch (err) {
-      return error(
-        err.message || "Could not create vendor",
-        400
-      );
-    }
-  }
-
-  // --------------------------------------------------------
-  // VENDOR-SPECIFIC PRICING
-  // --------------------------------------------------------
-
-  // Get all product prices and volume tiers for one vendor.
-  const vendorPricesMatch = path.match(
-    /^\/api\/vendors\/([^/]+)\/prices$/
-  );
-
-  if (vendorPricesMatch && method === "GET") {
-    const vendorId = vendorPricesMatch[1];
-
-    const vendor = await getVendor(db, vendorId);
-
-    if (!vendor) {
-      return error("Vendor not found", 404);
-    }
-
-    const { results } = await db.prepare(`
-      SELECT
-        p.id AS product_id,
-        p.product_name,
-        p.sku,
-        p.unit_price_cents AS standard_price_cents,
-        p.minimum_quantity AS standard_minimum_quantity,
-        p.is_active,
-        vp.unit_price_cents AS vendor_price_cents,
-        vp.minimum_quantity AS vendor_minimum_quantity
-      FROM wholesale_products p
-      LEFT JOIN vendor_product_prices vp
-        ON vp.product_id = p.id
-        AND vp.vendor_id = ?
-      ORDER BY p.product_name
-    `).bind(vendorId).all();
-
-    const tiers = await db.prepare(`
-      SELECT
-        product_id,
-        minimum_quantity,
-        unit_price_cents
-      FROM vendor_product_price_tiers
-      WHERE vendor_id = ?
-      ORDER BY product_id, minimum_quantity
-    `).bind(vendorId).all();
-
-    const tierMap = {};
-
-    for (const tier of tiers.results || []) {
-      if (!tierMap[tier.product_id]) {
-        tierMap[tier.product_id] = [];
-      }
-
-      tierMap[tier.product_id].push(tier);
-    }
-
-    const products = results.map((product) => ({
-      ...product,
-      volume_tiers: tierMap[product.product_id] || [],
-    }));
-
-    return json({
-      success: true,
-      vendor,
-      products,
-    });
-  }
-
-  // Set or update a vendor's base price for one product.
-  const vendorProductPriceMatch = path.match(
-    /^\/api\/vendors\/([^/]+)\/prices\/([^/]+)$/
-  );
-
-  if (vendorProductPriceMatch && method === "PUT") {
-    const vendorId = vendorProductPriceMatch[1];
-    const productId = vendorProductPriceMatch[2];
-    const body = await readJson(request);
-
-    if (!validMoney(body?.unit_price_cents)) {
-      return error(
-        "unit_price_cents must be a nonnegative integer"
-      );
-    }
-
-    if (
-      body.minimum_quantity !== undefined &&
-      body.minimum_quantity !== null &&
-      !validQuantity(body.minimum_quantity)
-    ) {
-      return error(
-        "minimum_quantity must be a positive integer or null"
-      );
-    }
-
-    const vendor = await getVendor(db, vendorId);
-
-    if (!vendor) {
-      return error("Vendor not found", 404);
-    }
-
-    const product = await db.prepare(`
-      SELECT id
-      FROM wholesale_products
-      WHERE id = ?
-    `).bind(productId).first();
-
-    if (!product) {
-      return error("Product not found", 404);
-    }
-
-    const id = makeId("vprice");
-
-    try {
-      await db.prepare(`
-        INSERT INTO vendor_product_prices (
-          id,
-          vendor_id,
-          product_id,
-          unit_price_cents,
-          minimum_quantity
-        )
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(vendor_id, product_id)
-        DO UPDATE SET
-          unit_price_cents = excluded.unit_price_cents,
-          minimum_quantity = excluded.minimum_quantity,
-          updated_at = CURRENT_TIMESTAMP
-      `).bind(
-        id,
-        vendorId,
-        productId,
-        body.unit_price_cents,
-        body.minimum_quantity ?? null
-      ).run();
-
-      await audit(
-        db,
-        "vendor_product_price_updated",
-        "vendor_product_price",
-        productId,
-        vendorId,
-        {
-          unit_price_cents: body.unit_price_cents,
-          minimum_quantity: body.minimum_quantity ?? null,
-        }
-      );
-
-      const saved = await db.prepare(`
-        SELECT *
-        FROM vendor_product_prices
-        WHERE vendor_id = ?
-          AND product_id = ?
-      `).bind(vendorId, productId).first();
-
-      return json({
-        success: true,
-        pricing: saved,
-      });
-    } catch (err) {
-      return error(
-        err.message || "Could not save vendor pricing",
-        400
-      );
-    }
-  }
-
-  // Delete a negotiated base price.
-  // Standard wholesale pricing becomes the fallback.
-  if (vendorProductPriceMatch && method === "DELETE") {
-    const vendorId = vendorProductPriceMatch[1];
-    const productId = vendorProductPriceMatch[2];
-
-    const result = await db.prepare(`
-      DELETE FROM vendor_product_prices
-      WHERE vendor_id = ?
-        AND product_id = ?
-    `).bind(vendorId, productId).run();
-
-    await audit(
-      db,
-      "vendor_product_price_removed",
-      "vendor_product_price",
-      productId,
-      vendorId
-    );
-
-    return json({
-      success: true,
-      deleted: result.meta?.changes > 0,
-      message: "Vendor base price removed.",
-    });
-  }
-
-  // --------------------------------------------------------
-  // VOLUME PRICE TIERS
-  // --------------------------------------------------------
-
-  const vendorTiersMatch = path.match(
-    /^\/api\/vendors\/([^/]+)\/prices\/([^/]+)\/tiers$/
-  );
-
-  if (vendorTiersMatch && method === "GET") {
-    const vendorId = vendorTiersMatch[1];
-    const productId = vendorTiersMatch[2];
-
-    const { results } = await db.prepare(`
-      SELECT *
-      FROM vendor_product_price_tiers
-      WHERE vendor_id = ?
-        AND product_id = ?
-      ORDER BY minimum_quantity ASC
-    `).bind(vendorId, productId).all();
-
-    return json({
-      success: true,
-      tiers: results,
-    });
-  }
-
-  // Replace all volume tiers for a vendor/product.
-  // Send an empty tiers array to remove all tiers.
-  if (vendorTiersMatch && method === "PUT") {
-    const vendorId = vendorTiersMatch[1];
-    const productId = vendorTiersMatch[2];
-    const body = await readJson(request);
-
-    if (!Array.isArray(body?.tiers)) {
-      return error("A tiers array is required");
-    }
-
-    const vendor = await getVendor(db, vendorId);
-
-    if (!vendor) {
-      return error("Vendor not found", 404);
-    }
-
-    const product = await db.prepare(`
-      SELECT id
-      FROM wholesale_products
-      WHERE id = ?
-    `).bind(productId).first();
-
-    if (!product) {
-      return error("Product not found", 404);
-    }
-
-    const seenQuantities = new Set();
-
-    for (const tier of body.tiers) {
-      if (
-        !validQuantity(tier.minimum_quantity) ||
-        !validMoney(tier.unit_price_cents)
-      ) {
-        return error(
-          "Every tier requires a positive integer minimum_quantity and nonnegative integer unit_price_cents"
-        );
-      }
-
-      if (seenQuantities.has(tier.minimum_quantity)) {
-        return error(
-          "Each tier must have a unique minimum_quantity"
-        );
-      }
-
-      seenQuantities.add(tier.minimum_quantity);
-    }
-
-    const statements = [
-      db.prepare(`
-        DELETE FROM vendor_product_price_tiers
-        WHERE vendor_id = ?
-          AND product_id = ?
-      `).bind(vendorId, productId),
-
-      ...body.tiers.map((tier) =>
-        db.prepare(`
-          INSERT INTO vendor_product_price_tiers (
-            id,
-            vendor_id,
-            product_id,
-            minimum_quantity,
-            unit_price_cents
-          )
-          VALUES (?, ?, ?, ?, ?)
-        `).bind(
-          makeId("tier"),
-          vendorId,
-          productId,
-          tier.minimum_quantity,
-          tier.unit_price_cents
-        )
-      ),
-    ];
-
-    try {
-      await db.batch(statements);
-
-      await audit(
-        db,
-        "vendor_volume_tiers_updated",
-        "vendor_product_price_tiers",
-        productId,
-        vendorId,
-        { tier_count: body.tiers.length }
-      );
-
-      const { results } = await db.prepare(`
-        SELECT *
-        FROM vendor_product_price_tiers
-        WHERE vendor_id = ?
-          AND product_id = ?
-        ORDER BY minimum_quantity ASC
-      `).bind(vendorId, productId).all();
-
-      return json({
-        success: true,
-        tiers: results,
-      });
-    } catch (err) {
-      return error(
-        err.message || "Could not update volume tiers",
-        400
-      );
-    }
-  }
-
-  // --------------------------------------------------------
-  // INDIVIDUAL VENDOR DETAILS
-  // --------------------------------------------------------
-
-  const vendorMatch = path.match(
-    /^\/api\/vendors\/([^/]+)$/
-  );
-
-  if (vendorMatch && method === "GET") {
-    const vendor = await db.prepare(`
-      SELECT *
-      FROM vendors
-      WHERE id = ?
-    `).bind(vendorMatch[1]).first();
-
-    if (!vendor) {
-      return error("Vendor not found", 404);
-    }
-
-    return json({ success: true, vendor });
-  }
-
-  if (vendorMatch && method === "PATCH") {
-    const id = vendorMatch[1];
-    const body = await readJson(request);
-
-    if (!body || Object.keys(body).length === 0) {
-      return error("No update fields supplied");
-    }
-
+    const vendorId = adminVendorMatch[1];
+    const body = await bodyJson(request);
     const allowed = [
-      "business_name",
-      "primary_contact",
-      "email",
-      "phone",
-      "website",
-      "business_type",
-      "billing_address",
-      "billing_city",
-      "billing_state",
-      "billing_zip",
-      "account_status",
-      "contract_start",
-      "contract_end",
-      "notes",
+      "business_name", "primary_contact", "email", "phone",
+      "website", "business_type", "billing_address",
+      "billing_city", "billing_state", "billing_zip",
+      "account_status", "contract_start", "contract_end", "notes",
     ];
 
-    const fields = Object.keys(body).filter(
-      (key) => allowed.includes(key)
-    );
+    const fields = Object.keys(body || {}).filter((key) => allowed.includes(key));
+    if (!fields.length) return fail("No valid vendor fields supplied.", 400, headers);
 
-    if (!fields.length) {
-      return error("No valid update fields supplied");
+    if (body.account_status && !["pending", "active", "suspended", "inactive"].includes(body.account_status)) {
+      return fail("Invalid vendor account status.", 400, headers);
     }
 
-    const assignments = fields
-      .map((field) => `${field} = ?`)
-      .join(", ");
-
-    const values = fields.map((field) => body[field]);
-
+    const sets = fields.map((field) => `${field} = ?`).join(", ");
     try {
       await db.prepare(`
         UPDATE vendors
-        SET ${assignments}, updated_at = CURRENT_TIMESTAMP
+        SET ${sets}, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).bind(...values, id).run();
+      `).bind(...fields.map((field) => body[field]), vendorId).run();
 
-      await audit(
-        db,
-        "vendor_updated",
-        "vendor",
-        id,
-        id,
-        { fields }
-      );
-
-      const vendor = await db.prepare(`
-        SELECT *
-        FROM vendors
-        WHERE id = ?
-      `).bind(id).first();
-
-      if (!vendor) {
-        return error("Vendor not found", 404);
+      if (body.account_status === "active") {
+        await db.prepare(`
+          UPDATE platform_accounts
+          SET account_status = 'active', updated_at = CURRENT_TIMESTAMP
+          WHERE vendor_id = ?
+            AND account_status = 'pending'
+        `).bind(vendorId).run();
+      } else if (["suspended", "inactive"].includes(body.account_status)) {
+        await db.prepare(`
+          UPDATE platform_accounts
+          SET account_status = 'disabled', updated_at = CURRENT_TIMESTAMP
+          WHERE vendor_id = ?
+        `).bind(vendorId).run();
       }
 
-      return json({ success: true, vendor });
+      await audit(db, "vendor_updated", "vendor", vendorId, vendorId, account.id, { fields });
+      const vendor = await db.prepare("SELECT * FROM vendors WHERE id = ?").bind(vendorId).first();
+
+      if (!vendor) return fail("Vendor not found.", 404, headers);
+      return json({ success: true, vendor }, 200, headers);
     } catch (err) {
-      return error(
-        err.message || "Could not update vendor",
-        400
-      );
+      return fail(err.message || "Could not update vendor.", 400, headers);
     }
   }
 
   // --------------------------------------------------------
-  // WHOLESALE PRODUCTS
+  // ADMIN: VENDOR ACCOUNTS
+  // --------------------------------------------------------
+
+  if (path === "/api/admin/accounts" && method === "GET") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const { results } = await db.prepare(`
+      SELECT id, vendor_id, email, display_name, role,
+             account_status, last_login_at, created_at
+      FROM platform_accounts
+      ORDER BY created_at DESC
+    `).all();
+
+    return json({ success: true, accounts: results }, 200, headers);
+  }
+
+  // --------------------------------------------------------
+  // ADMIN: PRODUCT CATALOG
   // --------------------------------------------------------
 
   if (path === "/api/products" && method === "GET") {
-    const activeOnly =
-      url.searchParams.get("active") !== "false";
+    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
 
-    const query = activeOnly
-      ? `
-          SELECT *
-          FROM wholesale_products
-          WHERE is_active = 1
-          ORDER BY product_name
-        `
-      : `
-          SELECT *
-          FROM wholesale_products
-          ORDER BY product_name
-        `;
+    const { results } = await db.prepare(`
+      SELECT * FROM wholesale_products
+      WHERE is_active = 1
+      ORDER BY product_name
+    `).all();
 
-    const { results } = await db.prepare(query).all();
+    if (isAdmin) return json({ success: true, products: results }, 200, headers);
 
-    return json({
-      success: true,
-      products: results,
-    });
+    const products = [];
+    for (const product of results) {
+      const pricing = await getProductPrice(db, account.vendor_id, product, product.minimum_quantity);
+      products.push({
+        ...product,
+        unit_price_cents: pricing.unit_price_cents,
+        pricing_source: pricing.pricing_source,
+        minimum_quantity: pricing.minimum_quantity,
+      });
+    }
+
+    return json({ success: true, products }, 200, headers);
   }
 
   if (path === "/api/products" && method === "POST") {
-    const body = await readJson(request);
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
 
-    if (
-      !body?.product_name ||
-      !validMoney(body.unit_price_cents)
-    ) {
-      return error(
-        "product_name and nonnegative integer unit_price_cents are required"
-      );
+    const body = await bodyJson(request);
+    const minimum = Number(body?.minimum_quantity ?? 1);
+
+    if (!body?.product_name?.trim() ||
+        !validMoney(body.unit_price_cents) ||
+        !validQuantity(minimum)) {
+      return fail("Product name, valid price in cents, and minimum quantity are required.", 400, headers);
     }
 
-    const minimum = Number(body.minimum_quantity ?? 1);
-
-    if (!validQuantity(minimum)) {
-      return error(
-        "minimum_quantity must be a positive integer"
-      );
-    }
-
-    const id = makeId("product");
+    const productId = id("product");
 
     try {
       await db.prepare(`
         INSERT INTO wholesale_products (
-          id,
-          product_name,
-          description,
-          sku,
-          unit_price_cents,
-          minimum_quantity,
-          is_active
+          id, product_name, description, sku,
+          unit_price_cents, minimum_quantity, is_active
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).bind(
-        id,
+        productId,
         body.product_name.trim(),
         body.description || null,
         body.sku || null,
@@ -804,178 +697,230 @@ async function handleRequest(request, env) {
         body.is_active === false ? 0 : 1
       ).run();
 
-      await audit(
-        db,
-        "product_created",
-        "wholesale_product",
-        id,
-        null,
-        { product_name: body.product_name }
-      );
-
-      const product = await db.prepare(`
-        SELECT *
-        FROM wholesale_products
-        WHERE id = ?
-      `).bind(id).first();
-
-      return json({ success: true, product }, 201);
+      await audit(db, "product_created", "wholesale_product", productId, null, account.id);
+      const product = await db.prepare("SELECT * FROM wholesale_products WHERE id = ?").bind(productId).first();
+      return json({ success: true, product }, 201, headers);
     } catch (err) {
-      return error(
-        err.message || "Could not create product",
-        400
-      );
+      return fail(err.message || "Could not create product.", 400, headers);
     }
   }
 
-  const productMatch = path.match(
-    /^\/api\/products\/([^/]+)$/
-  );
+  const productMatch = path.match(/^\/api\/products\/([^/]+)$/);
 
   if (productMatch && method === "PATCH") {
-    const id = productMatch[1];
-    const body = await readJson(request);
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
 
+    const productId = productMatch[1];
+    const body = await bodyJson(request);
     const allowed = [
-      "product_name",
-      "description",
-      "sku",
-      "unit_price_cents",
-      "minimum_quantity",
-      "is_active",
+      "product_name", "description", "sku",
+      "unit_price_cents", "minimum_quantity", "is_active",
     ];
+    const fields = Object.keys(body || {}).filter((key) => allowed.includes(key));
 
-    const fields = Object.keys(body || {}).filter(
-      (key) => allowed.includes(key)
-    );
-
-    if (!fields.length) {
-      return error("No valid update fields supplied");
+    if (!fields.length) return fail("No valid product fields supplied.", 400, headers);
+    if (body.unit_price_cents !== undefined && !validMoney(body.unit_price_cents)) {
+      return fail("Price must be a nonnegative integer in cents.", 400, headers);
     }
-
-    if (
-      body.unit_price_cents !== undefined &&
-      !validMoney(body.unit_price_cents)
-    ) {
-      return error(
-        "unit_price_cents must be a nonnegative integer"
-      );
-    }
-
-    if (
-      body.minimum_quantity !== undefined &&
-      !validQuantity(body.minimum_quantity)
-    ) {
-      return error(
-        "minimum_quantity must be a positive integer"
-      );
+    if (body.minimum_quantity !== undefined && !validQuantity(body.minimum_quantity)) {
+      return fail("Minimum quantity must be a positive integer.", 400, headers);
     }
 
     const values = fields.map((field) =>
-      field === "is_active"
-        ? (body[field] ? 1 : 0)
-        : body[field]
+      field === "is_active" ? (body[field] ? 1 : 0) : body[field]
     );
-
-    const assignments = fields
-      .map((field) => `${field} = ?`)
-      .join(", ");
 
     try {
       await db.prepare(`
         UPDATE wholesale_products
-        SET ${assignments}, updated_at = CURRENT_TIMESTAMP
+        SET ${fields.map((field) => `${field} = ?`).join(", ")},
+            updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).bind(...values, id).run();
+      `).bind(...values, productId).run();
 
-      const product = await db.prepare(`
-        SELECT *
-        FROM wholesale_products
-        WHERE id = ?
-      `).bind(id).first();
+      const product = await db.prepare("SELECT * FROM wholesale_products WHERE id = ?").bind(productId).first();
+      if (!product) return fail("Product not found.", 404, headers);
 
-      if (!product) {
-        return error("Product not found", 404);
-      }
-
-      await audit(
-        db,
-        "product_updated",
-        "wholesale_product",
-        id
-      );
-
-      return json({ success: true, product });
+      await audit(db, "product_updated", "wholesale_product", productId, null, account.id);
+      return json({ success: true, product }, 200, headers);
     } catch (err) {
-      return error(
-        err.message || "Could not update product",
-        400
-      );
+      return fail(err.message || "Could not update product.", 400, headers);
     }
   }
 
   // --------------------------------------------------------
-  // VENDOR BILLING PROFILES
+  // ADMIN: VENDOR PRICING AND VOLUME TIERS
   // --------------------------------------------------------
 
-  const billingMatch = path.match(
-    /^\/api\/billing\/([^/]+)$/
+  const pricingMatch = path.match(/^\/api\/admin\/vendors\/([^/]+)\/prices$/);
+
+  if (pricingMatch && method === "GET") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const vendorId = pricingMatch[1];
+    const { results } = await db.prepare(`
+      SELECT p.id AS product_id, p.product_name, p.sku,
+             p.unit_price_cents AS standard_price_cents,
+             p.minimum_quantity AS standard_minimum_quantity,
+             vp.unit_price_cents AS vendor_price_cents,
+             vp.minimum_quantity AS vendor_minimum_quantity
+      FROM wholesale_products p
+      LEFT JOIN vendor_product_prices vp
+        ON vp.product_id = p.id AND vp.vendor_id = ?
+      ORDER BY p.product_name
+    `).bind(vendorId).all();
+
+    const { results: tiers } = await db.prepare(`
+      SELECT * FROM vendor_product_price_tiers
+      WHERE vendor_id = ?
+      ORDER BY product_id, minimum_quantity
+    `).bind(vendorId).all();
+
+    return json({ success: true, products: results, tiers }, 200, headers);
+  }
+
+  const priceMatch = path.match(
+    /^\/api\/admin\/vendors\/([^/]+)\/prices\/([^/]+)$/
   );
 
-  if (billingMatch && method === "GET") {
-    const profile = await db.prepare(`
-      SELECT *
-      FROM vendor_billing_profiles
-      WHERE vendor_id = ?
-    `).bind(billingMatch[1]).first();
+  if (priceMatch && method === "PUT") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
 
-    if (!profile) {
-      return error("Billing profile not found", 404);
+    const [vendorId, productId] = priceMatch.slice(1);
+    const body = await bodyJson(request);
+
+    if (!validMoney(body?.unit_price_cents) ||
+        (body.minimum_quantity != null && !validQuantity(body.minimum_quantity))) {
+      return fail("Valid unit_price_cents and optional minimum_quantity are required.", 400, headers);
     }
 
-    return json({
-      success: true,
-      billing: profile,
-    });
-  }
-
-  if (
-    billingMatch &&
-    (method === "POST" || method === "PUT")
-  ) {
-    const vendorId = billingMatch[1];
-    const body = await readJson(request);
-
-    if (!["billcom", "square"].includes(body?.billing_method)) {
-      return error(
-        "billing_method must be billcom or square"
-      );
-    }
-
-    if (
-      typeof body.payment_terms !== "string" ||
-      !body.payment_terms.trim()
-    ) {
-      return error("Custom payment_terms are required");
-    }
-
-    const vendor = await getVendor(db, vendorId);
-
-    if (!vendor) {
-      return error("Vendor not found", 404);
-    }
-
-    const id = makeId("billing");
+    const priceId = id("vprice");
 
     try {
       await db.prepare(`
+        INSERT INTO vendor_product_prices (
+          id, vendor_id, product_id, unit_price_cents, minimum_quantity
+        )
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(vendor_id, product_id)
+        DO UPDATE SET
+          unit_price_cents = excluded.unit_price_cents,
+          minimum_quantity = excluded.minimum_quantity,
+          updated_at = CURRENT_TIMESTAMP
+      `).bind(
+        priceId, vendorId, productId,
+        body.unit_price_cents, body.minimum_quantity ?? null
+      ).run();
+
+      await audit(db, "vendor_price_updated", "vendor_product_price", productId, vendorId, account.id);
+      return json({ success: true }, 200, headers);
+    } catch (err) {
+      return fail(err.message || "Could not save vendor price.", 400, headers);
+    }
+  }
+
+  if (priceMatch && method === "DELETE") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const [vendorId, productId] = priceMatch.slice(1);
+
+    await db.prepare(`
+      DELETE FROM vendor_product_prices
+      WHERE vendor_id = ? AND product_id = ?
+    `).bind(vendorId, productId).run();
+
+    await audit(db, "vendor_price_removed", "vendor_product_price", productId, vendorId, account.id);
+    return json({ success: true }, 200, headers);
+  }
+
+  const tierMatch = path.match(
+    /^\/api\/admin\/vendors\/([^/]+)\/prices\/([^/]+)\/tiers$/
+  );
+
+  if (tierMatch && method === "PUT") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const [vendorId, productId] = tierMatch.slice(1);
+    const body = await bodyJson(request);
+
+    if (!Array.isArray(body?.tiers)) {
+      return fail("tiers must be an array.", 400, headers);
+    }
+
+    const seen = new Set();
+    for (const tier of body.tiers) {
+      if (!validQuantity(tier.minimum_quantity) ||
+          !validMoney(tier.unit_price_cents) ||
+          seen.has(tier.minimum_quantity)) {
+        return fail("Each tier needs a unique positive minimum quantity and nonnegative integer price in cents.", 400, headers);
+      }
+      seen.add(tier.minimum_quantity);
+    }
+
+    const statements = [
+      db.prepare(`
+        DELETE FROM vendor_product_price_tiers
+        WHERE vendor_id = ? AND product_id = ?
+      `).bind(vendorId, productId),
+      ...body.tiers.map((tier) => db.prepare(`
+        INSERT INTO vendor_product_price_tiers (
+          id, vendor_id, product_id, minimum_quantity, unit_price_cents
+        )
+        VALUES (?, ?, ?, ?, ?)
+      `).bind(
+        id("tier"), vendorId, productId,
+        tier.minimum_quantity, tier.unit_price_cents
+      )),
+    ];
+
+    try {
+      await db.batch(statements);
+      await audit(db, "vendor_volume_tiers_updated", "vendor_product_price_tiers", productId, vendorId, account.id, {
+        tier_count: body.tiers.length,
+      });
+      return json({ success: true, tiers: body.tiers }, 200, headers);
+    } catch (err) {
+      return fail(err.message || "Could not save volume tiers.", 400, headers);
+    }
+  }
+
+  // --------------------------------------------------------
+  // BILLING PROFILES
+  // --------------------------------------------------------
+
+  const billingMatch = path.match(/^\/api\/billing\/([^/]+)$/);
+
+  if (billingMatch) {
+    const vendorId = billingMatch[1];
+
+    if (isVendor && account.vendor_id !== vendorId) {
+      return fail("Forbidden.", 403, headers);
+    }
+    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
+
+    if (method === "GET") {
+      const billing = await db.prepare(`
+        SELECT * FROM vendor_billing_profiles WHERE vendor_id = ?
+      `).bind(vendorId).first();
+
+      return json({ success: true, billing }, 200, headers);
+    }
+
+    if (method === "PUT" || method === "POST") {
+      if (!isAdmin) return fail("Only Sweet Edge administrators can change billing settings.", 403, headers);
+
+      const body = await bodyJson(request);
+
+      if (!["billcom", "square"].includes(body?.billing_method) ||
+          typeof body.payment_terms !== "string" ||
+          !body.payment_terms.trim()) {
+        return fail("Choose billcom or square and provide custom payment terms.", 400, headers);
+      }
+
+      await db.prepare(`
         INSERT INTO vendor_billing_profiles (
-          id,
-          vendor_id,
-          billing_method,
-          payment_terms,
-          billing_contact_name,
-          billing_contact_email,
+          id, vendor_id, billing_method, payment_terms,
+          billing_contact_name, billing_contact_email,
           billcom_submission_instructions
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -984,262 +929,163 @@ async function handleRequest(request, env) {
           payment_terms = excluded.payment_terms,
           billing_contact_name = excluded.billing_contact_name,
           billing_contact_email = excluded.billing_contact_email,
-          billcom_submission_instructions =
-            excluded.billcom_submission_instructions,
+          billcom_submission_instructions = excluded.billcom_submission_instructions,
           updated_at = CURRENT_TIMESTAMP
       `).bind(
-        id,
-        vendorId,
-        body.billing_method,
+        id("billing"), vendorId, body.billing_method,
         body.payment_terms.trim(),
         body.billing_contact_name || null,
         body.billing_contact_email || null,
         body.billcom_submission_instructions || null
       ).run();
 
-      await audit(
-        db,
-        "billing_profile_updated",
-        "vendor_billing_profile",
-        vendorId,
-        vendorId,
-        {
-          billing_method: body.billing_method,
-          payment_terms: body.payment_terms,
-        }
-      );
-
-      const profile = await db.prepare(`
-        SELECT *
-        FROM vendor_billing_profiles
-        WHERE vendor_id = ?
+      await audit(db, "billing_profile_updated", "vendor_billing_profile", vendorId, vendorId, account.id);
+      const billing = await db.prepare(`
+        SELECT * FROM vendor_billing_profiles WHERE vendor_id = ?
       `).bind(vendorId).first();
 
-      return json({
-        success: true,
-        billing: profile,
-      });
-    } catch (err) {
-      return error(
-        err.message || "Could not save billing profile",
-        400
-      );
+      return json({ success: true, billing }, 200, headers);
     }
   }
 
   // --------------------------------------------------------
-  // WHOLESALE ORDER HISTORY
+  // VENDOR PORTAL: ORDERS
   // --------------------------------------------------------
 
   if (path === "/api/orders" && method === "GET") {
-    const vendorId = url.searchParams.get("vendor_id");
+    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
 
-    const query = vendorId
-      ? db.prepare(`
-          SELECT *
-          FROM wholesale_orders
-          WHERE vendor_id = ?
-          ORDER BY created_at DESC
-        `).bind(vendorId)
-      : db.prepare(`
-          SELECT *
-          FROM wholesale_orders
-          ORDER BY created_at DESC
-        `);
+    const vendorId = isVendor
+      ? account.vendor_id
+      : url.searchParams.get("vendor_id");
 
-    const { results } = await query.all();
+    if (isAdmin && !vendorId) {
+      const { results } = await db.prepare(`
+        SELECT * FROM wholesale_orders ORDER BY created_at DESC
+      `).all();
+      return json({ success: true, orders: results }, 200, headers);
+    }
 
-    return json({
-      success: true,
-      orders: results,
-    });
+    const { results } = await db.prepare(`
+      SELECT * FROM wholesale_orders
+      WHERE vendor_id = ?
+      ORDER BY created_at DESC
+    `).bind(vendorId).all();
+
+    return json({ success: true, orders: results }, 200, headers);
   }
 
-  // --------------------------------------------------------
-  // CREATE WHOLESALE ORDER
-  // --------------------------------------------------------
-
   if (path === "/api/orders" && method === "POST") {
-    const body = await readJson(request);
-
-    if (
-      !body?.vendor_id ||
-      !Array.isArray(body.items) ||
-      !body.items.length
-    ) {
-      return error(
-        "vendor_id and a non-empty items array are required"
-      );
+    if (!isVendor || account.role !== "vendor_admin") {
+      return fail("Only vendor administrators can submit orders.", 403, headers);
     }
+
+    const body = await bodyJson(request);
+
+    if (!Array.isArray(body?.items) || !body.items.length) {
+      return fail("A non-empty items array is required.", 400, headers);
+    }
+
+    const vendorId = account.vendor_id;
 
     const vendor = await db.prepare(`
-      SELECT id
-      FROM vendors
-      WHERE id = ?
-        AND account_status = 'active'
-    `).bind(body.vendor_id).first();
+      SELECT id FROM vendors
+      WHERE id = ? AND account_status = 'active'
+    `).bind(vendorId).first();
 
-    if (!vendor) {
-      return error("Active vendor not found", 404);
-    }
+    if (!vendor) return fail("Vendor account is not active.", 403, headers);
 
     const billing = await db.prepare(`
       SELECT billing_method, payment_terms
-      FROM vendor_billing_profiles
-      WHERE vendor_id = ?
-    `).bind(body.vendor_id).first();
+      FROM vendor_billing_profiles WHERE vendor_id = ?
+    `).bind(vendorId).first();
 
-    if (!billing) {
-      return error(
-        "Configure this vendor's billing profile before ordering"
-      );
-    }
+    if (!billing) return fail("Billing profile has not been configured.", 400, headers);
 
-    const normalizedItems = [];
+    const normalized = [];
     let subtotal = 0;
 
     for (const item of body.items) {
       const quantity = Number(item.quantity);
-
-      if (
-        !item.product_id ||
-        !validQuantity(quantity)
-      ) {
-        return error(
-          "Each item requires product_id and a positive integer quantity"
-        );
+      if (!item.product_id || !validQuantity(quantity)) {
+        return fail("Each order item needs a product_id and positive integer quantity.", 400, headers);
       }
 
       const product = await db.prepare(`
-        SELECT
-          id,
-          product_name,
-          unit_price_cents,
-          minimum_quantity
+        SELECT id, product_name, unit_price_cents, minimum_quantity
         FROM wholesale_products
-        WHERE id = ?
-          AND is_active = 1
+        WHERE id = ? AND is_active = 1
       `).bind(item.product_id).first();
 
-      if (!product) {
-        return error(
-          `Product not available: ${item.product_id}`
-        );
-      }
+      if (!product) return fail("One of the selected products is unavailable.", 400, headers);
 
-      let resolved;
-
+      let price;
       try {
-        resolved = await resolveVendorPrice(
-          db,
-          body.vendor_id,
-          product,
-          quantity
-        );
+        price = await getProductPrice(db, vendorId, product, quantity);
       } catch (err) {
-        return error(err.message);
+        return fail(err.message, 400, headers);
       }
 
-      const lineTotal =
-        resolved.unit_price_cents * quantity;
-
-      if (!Number.isSafeInteger(lineTotal)) {
-        return error("Order line total is too large");
-      }
+      const lineTotal = price.unit_price_cents * quantity;
+      if (!Number.isSafeInteger(lineTotal)) return fail("Order line total is too large.", 400, headers);
 
       subtotal += lineTotal;
+      if (!Number.isSafeInteger(subtotal)) return fail("Order total is too large.", 400, headers);
 
-      if (!Number.isSafeInteger(subtotal)) {
-        return error("Order total is too large");
-      }
-
-      normalizedItems.push({
+      normalized.push({
         product_id: product.id,
         product_name: product.product_name,
-        unit_price_cents: resolved.unit_price_cents,
+        unit_price_cents: price.unit_price_cents,
         quantity,
         line_total_cents: lineTotal,
-        pricing_source: resolved.pricing_source,
-        tier_minimum_quantity:
-          resolved.tier_minimum_quantity,
+        pricing_source: price.pricing_source,
+        tier_minimum_quantity: price.tier_minimum_quantity,
       });
     }
 
-    const orderId = makeId("order");
-    const orderNumber = makeNumber("SEW");
+    const orderId = id("order");
+    const orderNumber = number("SEW");
 
     const statements = [
       db.prepare(`
         INSERT INTO wholesale_orders (
-          id,
-          order_number,
-          vendor_id,
-          order_status,
-          billing_method,
-          payment_terms,
-          subtotal_cents,
-          total_cents,
-          vendor_notes
+          id, order_number, vendor_id, order_status,
+          billing_method, payment_terms,
+          subtotal_cents, total_cents, vendor_notes
         )
         VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?)
       `).bind(
-        orderId,
-        orderNumber,
-        body.vendor_id,
-        billing.billing_method,
-        billing.payment_terms,
-        subtotal,
-        subtotal,
-        body.vendor_notes || null
+        orderId, orderNumber, vendorId,
+        billing.billing_method, billing.payment_terms,
+        subtotal, subtotal, body.vendor_notes || null
       ),
-
-      ...normalizedItems.map((item) =>
-        db.prepare(`
-          INSERT INTO wholesale_order_items (
-            id,
-            wholesale_order_id,
-            product_id,
-            product_name,
-            unit_price_cents,
-            quantity,
-            line_total_cents
-          )
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).bind(
-          makeId("item"),
-          orderId,
-          item.product_id,
-          item.product_name,
-          item.unit_price_cents,
-          item.quantity,
-          item.line_total_cents
+      ...normalized.map((item) => db.prepare(`
+        INSERT INTO wholesale_order_items (
+          id, wholesale_order_id, product_id, product_name,
+          unit_price_cents, quantity, line_total_cents
         )
-      ),
-
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        id("item"), orderId, item.product_id,
+        item.product_name, item.unit_price_cents,
+        item.quantity, item.line_total_cents
+      )),
       db.prepare(`
         INSERT INTO vendor_audit_log (
-          vendor_id,
-          actor_user_id,
-          action,
-          entity_type,
-          entity_id,
-          details_json
+          vendor_id, actor_user_id, action,
+          entity_type, entity_id, details_json
         )
-        VALUES (
-          ?, NULL, 'wholesale_order_created',
-          'wholesale_order', ?, ?
-        )
+        VALUES (?, ?, 'wholesale_order_created',
+          'wholesale_order', ?, ?)
       `).bind(
-        body.vendor_id,
-        orderId,
+        vendorId, account.id, orderId,
         JSON.stringify({
           order_number: orderNumber,
           total_cents: subtotal,
-          pricing: normalizedItems.map((item) => ({
+          pricing: normalized.map((item) => ({
             product_id: item.product_id,
             pricing_source: item.pricing_source,
-            tier_minimum_quantity:
-              item.tier_minimum_quantity,
+            tier_minimum_quantity: item.tier_minimum_quantity,
           })),
         })
       ),
@@ -1247,71 +1093,67 @@ async function handleRequest(request, env) {
 
     try {
       await db.batch(statements);
-
       const order = await db.prepare(`
-        SELECT *
-        FROM wholesale_orders
-        WHERE id = ?
+        SELECT * FROM wholesale_orders WHERE id = ?
       `).bind(orderId).first();
 
-      const { results: savedItems } = await db.prepare(`
-        SELECT *
-        FROM wholesale_order_items
-        WHERE wholesale_order_id = ?
+      const { results: items } = await db.prepare(`
+        SELECT * FROM wholesale_order_items WHERE wholesale_order_id = ?
       `).bind(orderId).all();
 
       return json({
         success: true,
         order,
-        items: savedItems,
-        pricing: normalizedItems.map((item) => ({
-          product_id: item.product_id,
-          product_name: item.product_name,
-          pricing_source: item.pricing_source,
-          tier_minimum_quantity:
-            item.tier_minimum_quantity,
-        })),
-        message:
-          "Order recorded successfully. No payment has been collected.",
-      }, 201);
+        items,
+        message: "Order submitted. No payment has been collected.",
+      }, 201, headers);
     } catch (err) {
-      return error(
-        err.message || "Could not create wholesale order",
-        400
-      );
+      return fail(err.message || "Could not submit order.", 400, headers);
     }
   }
 
-  // --------------------------------------------------------
-  // SINGLE ORDER DETAILS
-  // --------------------------------------------------------
-
-  const orderMatch = path.match(
-    /^\/api\/orders\/([^/]+)$/
-  );
+  const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
 
   if (orderMatch && method === "GET") {
     const order = await db.prepare(`
-      SELECT *
-      FROM wholesale_orders
-      WHERE id = ?
+      SELECT * FROM wholesale_orders WHERE id = ?
     `).bind(orderMatch[1]).first();
 
-    if (!order) {
-      return error("Order not found", 404);
+    if (!order) return fail("Order not found.", 404, headers);
+    if (isVendor && order.vendor_id !== account.vendor_id) {
+      return fail("Forbidden.", 403, headers);
     }
+    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
 
     const { results: items } = await db.prepare(`
-      SELECT *
-      FROM wholesale_order_items
+      SELECT * FROM wholesale_order_items
       WHERE wholesale_order_id = ?
-    `).bind(orderMatch[1]).all();
+    `).bind(order.id).all();
 
-    return json({
-      success: true,
-      order,
-      items,
+    return json({ success: true, order, items }, 200, headers);
+  }
+
+  if (orderMatch && method === "PATCH") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const body = await bodyJson(request);
+    const allowed = ["draft", "submitted", "accepted", "preparing", "ready", "completed", "cancelled"];
+
+    if (!allowed.includes(body?.order_status)) {
+      return fail("Invalid order status.", 400, headers);
+    }
+
+    await db.prepare(`
+      UPDATE wholesale_orders
+      SET order_status = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(body.order_status, orderMatch[1]).run();
+
+    await audit(db, "order_status_updated", "wholesale_order", orderMatch[1], null, account.id, {
+      order_status: body.order_status,
     });
+
+    return json({ success: true }, 200, headers);
   }
 
   // --------------------------------------------------------
@@ -1319,47 +1161,152 @@ async function handleRequest(request, env) {
   // --------------------------------------------------------
 
   if (path === "/api/invoices" && method === "GET") {
-    const vendorId = url.searchParams.get("vendor_id");
+    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
 
-    const query = vendorId
-      ? db.prepare(`
-          SELECT *
-          FROM vendor_invoices
-          WHERE vendor_id = ?
-          ORDER BY created_at DESC
-        `).bind(vendorId)
-      : db.prepare(`
-          SELECT *
-          FROM vendor_invoices
-          ORDER BY created_at DESC
-        `);
+    const vendorId = isVendor
+      ? account.vendor_id
+      : url.searchParams.get("vendor_id");
 
-    const { results } = await query.all();
+    if (isAdmin && !vendorId) {
+      const { results } = await db.prepare(`
+        SELECT * FROM vendor_invoices ORDER BY created_at DESC
+      `).all();
+      return json({ success: true, invoices: results }, 200, headers);
+    }
 
-    return json({
-      success: true,
-      invoices: results,
-    });
+    const { results } = await db.prepare(`
+      SELECT * FROM vendor_invoices
+      WHERE vendor_id = ?
+      ORDER BY created_at DESC
+    `).bind(vendorId).all();
+
+    return json({ success: true, invoices: results }, 200, headers);
   }
 
-  return error("Route not found", 404);
-}
+  if (path === "/api/invoices" && method === "POST") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
 
-// ----------------------------------------------------------
-// WORKER ENTRY POINT
-// ----------------------------------------------------------
+    const body = await bodyJson(request);
+
+    if (!body?.vendor_id ||
+        !["billcom", "square"].includes(body.billing_method) ||
+        !["draft", "submitted", "awaiting_payment", "paid", "overdue", "void"].includes(body.invoice_status) ||
+        !validMoney(body.amount_cents)) {
+      return fail("Vendor, valid billing method, invoice status, and amount in cents are required.", 400, headers);
+    }
+
+    const vendor = await db.prepare("SELECT id FROM vendors WHERE id = ?").bind(body.vendor_id).first();
+    if (!vendor) return fail("Vendor not found.", 404, headers);
+
+    if (body.wholesale_order_id) {
+      const order = await db.prepare(`
+        SELECT id FROM wholesale_orders
+        WHERE id = ? AND vendor_id = ?
+      `).bind(body.wholesale_order_id, body.vendor_id).first();
+
+      if (!order) return fail("Order does not belong to this vendor.", 400, headers);
+    }
+
+    const invoiceId = id("invoice");
+    const invoiceNumber = body.invoice_number || number("SEI");
+
+    await db.prepare(`
+      INSERT INTO vendor_invoices (
+        id, invoice_number, vendor_id, wholesale_order_id,
+        billing_method, invoice_status, amount_cents,
+        issued_at, due_at, external_reference, notes
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).bind(
+      invoiceId,
+      invoiceNumber,
+      body.vendor_id,
+      body.wholesale_order_id || null,
+      body.billing_method,
+      body.invoice_status,
+      body.amount_cents,
+      body.issued_at || new Date().toISOString(),
+      body.due_at || null,
+      body.external_reference || null,
+      body.notes || null
+    ).run();
+
+    await audit(db, "invoice_created", "vendor_invoice", invoiceId, body.vendor_id, account.id);
+    const invoice = await db.prepare("SELECT * FROM vendor_invoices WHERE id = ?").bind(invoiceId).first();
+
+    return json({ success: true, invoice }, 201, headers);
+  }
+
+  const invoiceMatch = path.match(/^\/api\/invoices\/([^/]+)$/);
+
+  if (invoiceMatch && method === "PATCH") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const body = await bodyJson(request);
+    const allowedStatuses = ["draft", "submitted", "awaiting_payment", "paid", "overdue", "void"];
+
+    if (!allowedStatuses.includes(body?.invoice_status)) {
+      return fail("Invalid invoice status.", 400, headers);
+    }
+
+    const paidAt = body.invoice_status === "paid"
+      ? new Date().toISOString()
+      : null;
+
+    await db.prepare(`
+      UPDATE vendor_invoices
+      SET invoice_status = ?,
+          paid_at = CASE WHEN ? IS NOT NULL THEN ? ELSE paid_at END,
+          external_reference = COALESCE(?, external_reference),
+          notes = COALESCE(?, notes),
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ?
+    `).bind(
+      body.invoice_status,
+      paidAt,
+      paidAt,
+      body.external_reference ?? null,
+      body.notes ?? null,
+      invoiceMatch[1]
+    ).run();
+
+    await audit(db, "invoice_status_updated", "vendor_invoice", invoiceMatch[1], null, account.id, {
+      invoice_status: body.invoice_status,
+    });
+
+    const invoice = await db.prepare("SELECT * FROM vendor_invoices WHERE id = ?").bind(invoiceMatch[1]).first();
+    if (!invoice) return fail("Invoice not found.", 404, headers);
+
+    return json({ success: true, invoice }, 200, headers);
+  }
+
+  // --------------------------------------------------------
+  // ADMIN: AUDIT LOG
+  // --------------------------------------------------------
+
+  if (path === "/api/admin/audit" && method === "GET") {
+    if (!isAdmin) return fail("Forbidden.", 403, headers);
+
+    const { results } = await db.prepare(`
+      SELECT * FROM vendor_audit_log
+      ORDER BY created_at DESC
+      LIMIT 250
+    `).all();
+
+    return json({ success: true, entries: results }, 200, headers);
+  }
+
+  return fail("Route not found.", 404, headers);
+}
 
 export default {
   async fetch(request, env) {
     try {
-      return await handleRequest(request, env);
+      return await route(request, env);
     } catch (err) {
-      console.error(
-        "Sweet Edge Vendor API error:",
-        err
-      );
-
-      return error("Internal server error", 500);
+      console.error("Sweet Edge Vendor API:", err);
+      const headers = corsHeaders(request, env);
+      return fail("Internal server error.", 500, headers);
     }
   },
 };

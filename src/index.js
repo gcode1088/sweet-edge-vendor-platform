@@ -6,18 +6,24 @@ const CORS_HEADERS_BASE = {
 };
 
 const SESSION_HOURS_DEFAULT = 24;
+const ADMIN_SESSION_HOURS = 4;
 const PBKDF2_ITERATIONS = 210000;
 
 function corsHeaders(request, env) {
   const origin = request.headers.get("Origin");
-  const allowed = env.APP_ORIGIN || "";
+  const allowed = String(env.APP_ORIGIN || "").replace(/\/+$/, "");
 
-  return {
+  const headers = {
     ...CORS_HEADERS_BASE,
-    "Access-Control-Allow-Origin":
-      origin && origin === allowed ? origin : allowed,
     "Vary": "Origin",
   };
+
+  // Only allow the exact configured frontend origin.
+  if (origin && allowed && origin === allowed) {
+    headers["Access-Control-Allow-Origin"] = origin;
+  }
+
+  return headers;
 }
 
 function json(data, status = 200, headers = {}) {
@@ -25,6 +31,7 @@ function json(data, status = 200, headers = {}) {
     status,
     headers: {
       "Content-Type": "application/json",
+      "Cache-Control": "no-store",
       ...headers,
     },
   });
@@ -42,6 +49,7 @@ function number(prefix) {
   const stamp = new Date().toISOString()
     .replace(/[-:TZ.]/g, "")
     .slice(0, 14);
+
   return `${prefix}-${stamp}-${crypto.randomUUID().slice(0, 6).toUpperCase()}`;
 }
 
@@ -61,9 +69,11 @@ function bytesToHex(bytes) {
 
 function hexToBytes(hex) {
   const out = new Uint8Array(hex.length / 2);
+
   for (let i = 0; i < out.length; i++) {
     out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
   }
+
   return out;
 }
 
@@ -76,7 +86,17 @@ async function sha256(value) {
     "SHA-256",
     new TextEncoder().encode(value)
   );
+
   return bytesToHex(digest);
+}
+
+async function requestIpHash(request) {
+  const ip =
+    request.headers.get("CF-Connecting-IP") ||
+    request.headers.get("X-Forwarded-For") ||
+    "unknown";
+
+  return sha256(ip);
 }
 
 async function passwordHash(password, saltHex = null) {
@@ -107,21 +127,31 @@ async function passwordHash(password, saltHex = null) {
 }
 
 async function verifyPassword(password, stored) {
-  if (!stored || !stored.startsWith("pbkdf2_sha256$")) return false;
+  if (!stored || !stored.startsWith("pbkdf2_sha256$")) {
+    return false;
+  }
 
   const parts = stored.split("$");
+
   if (parts.length !== 4) return false;
 
   const [, iterations, salt, expected] = parts;
-  if (Number(iterations) !== PBKDF2_ITERATIONS) return false;
+
+  if (Number(iterations) !== PBKDF2_ITERATIONS) {
+    return false;
+  }
 
   const actual = await passwordHash(password, salt);
+
   return actual.split("$")[3] === expected;
 }
 
 function bearer(request) {
   const value = request.headers.get("Authorization") || "";
-  return value.startsWith("Bearer ") ? value.slice(7).trim() : "";
+
+  return value.startsWith("Bearer ")
+    ? value.slice(7).trim()
+    : "";
 }
 
 function validEmail(value) {
@@ -137,18 +167,40 @@ function validQuantity(value) {
   return Number.isInteger(value) && value >= 1;
 }
 
-function sessionHours(env) {
-  const parsed = Number(env.SESSION_TTL_HOURS || SESSION_HOURS_DEFAULT);
-  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 720
+function sessionHours(account, env) {
+  if (account.role === "platform_admin") {
+    return ADMIN_SESSION_HOURS;
+  }
+
+  const parsed = Number(
+    env.SESSION_TTL_HOURS || SESSION_HOURS_DEFAULT
+  );
+
+  return Number.isFinite(parsed) && parsed >= 1 && parsed <= 72
     ? parsed
     : SESSION_HOURS_DEFAULT;
 }
 
-async function audit(db, action, entityType, entityId, vendorId, actorId, details = {}) {
+async function audit(
+  db,
+  action,
+  entityType,
+  entityId,
+  vendorId,
+  actorId,
+  details = {}
+) {
   await db.prepare(`
-    INSERT INTO vendor_audit_log
-      (vendor_id, actor_user_id, action, entity_type, entity_id, details_json)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO vendor_audit_log (
+      vendor_id,
+      actor_user_id,
+      actor_platform_account_id,
+      action,
+      entity_type,
+      entity_id,
+      details_json
+    )
+    VALUES (?, NULL, ?, ?, ?, ?, ?)
   `).bind(
     vendorId || null,
     actorId || null,
@@ -159,24 +211,45 @@ async function audit(db, action, entityType, entityId, vendorId, actorId, detail
   ).run();
 }
 
-async function createSession(db, accountId, env) {
+async function createSession(db, account, request, env) {
   const token = randomToken();
   const tokenHash = await sha256(token);
+
   const expires = new Date(
-    Date.now() + sessionHours(env) * 60 * 60 * 1000
+    Date.now() + sessionHours(account, env) * 60 * 60 * 1000
   ).toISOString();
 
-  await db.prepare(`
-    INSERT INTO platform_sessions
-      (id, account_id, token_hash, expires_at)
-    VALUES (?, ?, ?, ?)
-  `).bind(id("session"), accountId, tokenHash, expires).run();
+  const ipHash = await requestIpHash(request);
+  const userAgent = request.headers.get("User-Agent") || null;
 
-  return { token, expires_at: expires };
+  await db.prepare(`
+    INSERT INTO platform_sessions (
+      id,
+      account_id,
+      token_hash,
+      expires_at,
+      ip_hash,
+      user_agent
+    )
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).bind(
+    id("session"),
+    account.id,
+    tokenHash,
+    expires,
+    ipHash,
+    userAgent
+  ).run();
+
+  return {
+    token,
+    expires_at: expires,
+  };
 }
 
 async function currentAccount(request, db) {
   const token = bearer(request);
+
   if (!token) return null;
 
   const tokenHash = await sha256(token);
@@ -189,12 +262,16 @@ async function currentAccount(request, db) {
       a.display_name,
       a.role,
       a.account_status,
+      a.mfa_enabled_at,
       s.id AS session_id,
-      s.expires_at
+      s.expires_at,
+      s.last_reauthenticated_at
     FROM platform_sessions s
-    JOIN platform_accounts a ON a.id = s.account_id
+    JOIN platform_accounts a
+      ON a.id = s.account_id
     WHERE s.token_hash = ?
       AND s.expires_at > CURRENT_TIMESTAMP
+      AND s.revoked_at IS NULL
       AND a.account_status = 'active'
     LIMIT 1
   `).bind(tokenHash).first();
@@ -205,9 +282,14 @@ async function currentAccount(request, db) {
     UPDATE platform_sessions
     SET last_seen_at = CURRENT_TIMESTAMP
     WHERE id = ?
+      AND revoked_at IS NULL
   `).bind(account.session_id).run();
 
   return account;
+}
+
+function requireRole(account, roles) {
+  return Boolean(account && roles.includes(account.role));
 }
 
 function requireRole(account, roles) {

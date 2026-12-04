@@ -1,0 +1,125 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sweet Edge | Admin</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="sidebar-brand" href="/admin.html">
+        <span class="brand-mark small">SE</span>
+        <span>Sweet Edge<small>Wholesale Admin</small></span>
+      </a>
+      <nav class="side-nav">
+        <button class="nav-link active" data-view="overview">Overview</button>
+        <button class="nav-link" data-view="vendors">Vendors</button>
+        <button class="nav-link" data-view="catalog">Product catalog</button>
+        <button class="nav-link" data-view="pricing">Vendor pricing</button>
+        <button class="nav-link" data-view="orders">Orders</button>
+        <button class="nav-link" data-view="invoices">Invoices</button>
+        <button class="nav-link" data-view="accounts">User accounts</button>
+        <button class="nav-link" data-view="audit">Audit log</button>
+      </nav>
+      <button id="logoutButton" class="button ghost full-width">Sign out</button>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">SWEET EDGE / ADMINISTRATION</p>
+          <h1 id="pageTitle">Overview</h1>
+        </div>
+        <div class="user-chip" id="adminIdentity">Administrator</div>
+      </header>
+
+      <p id="adminMessage" class="form-message" role="status"></p>
+
+      <section class="view active" id="view-overview">
+        <div class="stat-grid" id="overviewStats">
+          <article class="stat-card"><span>Vendors</span><strong id="statVendors">—</strong></article>
+          <article class="stat-card"><span>Products</span><strong id="statProducts">—</strong></article>
+          <article class="stat-card"><span>Orders</span><strong id="statOrders">—</strong></article>
+          <article class="stat-card"><span>Invoices</span><strong id="statInvoices">—</strong></article>
+        </div>
+        <div class="panel">
+          <div class="panel-heading"><div><p class="eyebrow">WORKSPACE</p><h2>Wholesale operations</h2></div></div>
+          <p class="muted">Manage partner accounts, wholesale products, negotiated pricing, incoming orders, and invoice records.</p>
+        </div>
+      </section>
+
+      <section class="view" id="view-vendors">
+        <div class="section-heading">
+          <div><p class="eyebrow">PARTNER NETWORK</p><h2>Vendor accounts</h2></div>
+          <button class="button secondary" id="refreshVendors">Refresh</button>
+        </div>
+        <div class="panel table-wrap" id="vendorsTable"></div>
+      </section>
+
+      <section class="view" id="view-catalog">
+        <div class="section-heading">
+          <div><p class="eyebrow">WHOLESALE INVENTORY</p><h2>Product catalog</h2></div>
+        </div>
+        <form id="productForm" class="panel form-grid compact">
+          <label>Product name<input name="product_name" required></label>
+          <label>SKU<input name="sku"></label>
+          <label>Unit price ($)<input name="price" type="number" min="0" step="0.01" required></label>
+          <label>Minimum quantity<input name="minimum_quantity" type="number" min="1" value="1" required></label>
+          <label class="full">Description<textarea name="description" rows="2"></textarea></label>
+          <div class="full"><button class="button primary">Add product</button></div>
+        </form>
+        <div class="panel table-wrap" id="productsTable"></div>
+      </section>
+
+      <section class="view" id="view-pricing">
+        <div class="section-heading">
+          <div><p class="eyebrow">NEGOTIATED RATES</p><h2>Vendor pricing</h2></div>
+        </div>
+        <div class="panel stack">
+          <label>Select vendor<select id="pricingVendor"><option value="">Choose a vendor</option></select></label>
+          <div id="pricingEditor"></div>
+        </div>
+      </section>
+
+      <section class="view" id="view-orders">
+        <div class="section-heading"><div><p class="eyebrow">FULFILLMENT</p><h2>Wholesale orders</h2></div></div>
+        <div class="panel table-wrap" id="ordersTable"></div>
+      </section>
+
+      <section class="view" id="view-invoices">
+        <div class="section-heading"><div><p class="eyebrow">ACCOUNTS RECEIVABLE</p><h2>Invoices</h2></div></div>
+        <div class="panel table-wrap" id="invoicesTable"></div>
+        <div class="panel">
+          <h3>Create invoice record</h3>
+          <form id="invoiceForm" class="form-grid compact">
+            <label>Vendor<select name="vendor_id" id="invoiceVendor" required></select></label>
+            <label>Related order ID (optional)<input name="wholesale_order_id"></label>
+            <label>Billing method<select name="billing_method"><option value="billcom">Bill.com</option><option value="square">Square</option></select></label>
+            <label>Invoice status<select name="invoice_status"><option value="draft">Draft</option><option value="submitted">Submitted</option><option value="awaiting_payment">Awaiting payment</option></select></label>
+            <label>Amount ($)<input name="amount" type="number" min="0" step="0.01" required></label>
+            <label>Due date<input name="due_at" type="date"></label>
+            <label class="full">Notes<textarea name="notes" rows="2"></textarea></label>
+            <div class="full"><button class="button primary">Create invoice record</button></div>
+          </form>
+        </div>
+      </section>
+
+      <section class="view" id="view-accounts">
+        <div class="section-heading"><div><p class="eyebrow">ACCESS CONTROL</p><h2>User accounts</h2></div></div>
+        <div class="panel table-wrap" id="accountsTable"></div>
+      </section>
+
+      <section class="view" id="view-audit">
+        <div class="section-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Audit log</h2></div></div>
+        <div class="panel table-wrap" id="auditTable"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/admin.js"></script>
+</body>
+</html>

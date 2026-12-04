@@ -1,24 +1,9 @@
-name = "sweet-edge-vendor-api"
-main = "src/index.js"
-compatibility_date = "2026-12-03"
-
-# Default deployment uses the SANDBOX database only.
-# No production database is configured.
 
 name = "sweet-edge-vendor-api"
 main = "src/index.js"
 compatibility_date = "2026-12-03"
 
-# Sandbox environment only.
-[env.sandbox]
-name = "sweet-edge-vendor-api-sandbox"
-
-[[env.sandbox.d1_databases]]
-binding = "DB"
-database_name = "sweet-edge-sandbox-orders"
-database_id = "ff0acbc0-3ff5-48c1-a9de-9d74ad7b7c6b"
-migrations_dir = "migrations"
-
+# Sandbox environment only
 [env.sandbox]
 name = "sweet-edge-vendor-api-sandbox"
 

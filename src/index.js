@@ -1,4 +1,3 @@
-
 const CORS_HEADERS_BASE = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
@@ -257,8 +256,7 @@ async function currentAccount(request, db) {
   const account = await db.prepare(`
     SELECT
       a.id,
-      a.vendor_id,
-      a.email,
+            a.email,
       a.display_name,
       a.role,
       a.account_status,
@@ -292,10 +290,6 @@ function requireRole(account, roles) {
   return Boolean(account && roles.includes(account.role));
 }
 
-function requireRole(account, roles) {
-  return Boolean(account && roles.includes(account.role));
-}
-
 async function getProductPrice(db, vendorId, product, quantity) {
   const base = await db.prepare(`
     SELECT unit_price_cents, minimum_quantity
@@ -310,7 +304,11 @@ async function getProductPrice(db, vendorId, product, quantity) {
     ORDER BY minimum_quantity ASC
   `).bind(vendorId, product.id).all();
 
-  const minimum = base?.minimum_quantity ?? product.minimum_quantity;
+  // Vendor pricing may raise the global minimum, never lower it.
+  const minimum = Math.max(
+    Number(product.minimum_quantity || 1),
+    Number(base?.minimum_quantity || 1)
+  );
 
   if (quantity < minimum) {
     throw new Error(`${product.product_name} minimum order quantity is ${minimum}.`);
@@ -342,7 +340,7 @@ async function getProductPrice(db, vendorId, product, quantity) {
   return {
     unit_price_cents: product.unit_price_cents,
     pricing_source: "standard_wholesale",
-    minimum_quantity: product.minimum_quantity,
+    minimum_quantity: minimum,
     tier_minimum_quantity: null,
   };
 }
@@ -529,17 +527,7 @@ async function route(request, env) {
       return fail("Email and password are required.", 400, headers);
     }
 
-    const recent = await db.prepare(`
-      SELECT COUNT(*) AS attempts
-      FROM platform_login_attempts
-      WHERE email = ?
-        AND attempted_at >= datetime('now', '-15 minutes')
-        AND was_successful = 0
-    `).bind(email).first();
-
-    if ((recent?.attempts || 0) >= 8) {
-      return fail("Too many unsuccessful attempts. Try again later.", 429, headers);
-    }
+    const ipHash = await requestIpHash(request);
 
     const account = await db.prepare(`
       SELECT *
@@ -548,28 +536,79 @@ async function route(request, env) {
       LIMIT 1
     `).bind(email).first();
 
-    const valid = account &&
+    if (
+      account?.locked_until &&
+      new Date(account.locked_until).getTime() > Date.now()
+    ) {
+      return fail("Too many unsuccessful attempts. Try again later.", 429, headers);
+    }
+
+    const recent = await db.prepare(`
+      SELECT COUNT(*) AS attempts
+      FROM platform_login_attempts
+      WHERE attempted_at >= datetime('now', '-15 minutes')
+        AND was_successful = 0
+        AND (email = ? OR ip_hash = ?)
+    `).bind(email, ipHash).first();
+
+    if ((recent?.attempts || 0) >= 8) {
+      return fail("Too many unsuccessful attempts. Try again later.", 429, headers);
+    }
+
+    const passwordValid = account
+      ? await verifyPassword(body.password, account.password_hash)
+      : false;
+
+    const valid = Boolean(
+      account &&
       account.account_status === "active" &&
-      await verifyPassword(body.password, account.password_hash);
+      passwordValid
+    );
 
     await db.prepare(`
       INSERT INTO platform_login_attempts
-        (id, email, was_successful)
-      VALUES (?, ?, ?)
-    `).bind(id("attempt"), email, valid ? 1 : 0).run();
+        (id, email, was_successful, ip_hash)
+      VALUES (?, ?, ?, ?)
+    `).bind(
+      id("attempt"),
+      email,
+      valid ? 1 : 0,
+      ipHash
+    ).run();
 
     if (!valid) {
-      return fail("Email or password is incorrect, or the account is not active.", 401, headers);
-    }
+      if (account) {
+        const failedCount = Number(account.failed_login_count || 0) + 1;
+        const lockedUntil = failedCount >= 8
+          ? new Date(Date.now() + 15 * 60 * 1000).toISOString()
+          : null;
 
-    const session = await createSession(db, account, request, env);
+        await db.prepare(`
+          UPDATE platform_accounts
+          SET failed_login_count = ?,
+              locked_until = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ?
+        `).bind(failedCount, lockedUntil, account.id).run();
+      }
+
+      return fail(
+        "Email or password is incorrect, or the account is not active.",
+        401,
+        headers
+      );
+    }
 
     await db.prepare(`
       UPDATE platform_accounts
-      SET last_login_at = CURRENT_TIMESTAMP,
+      SET failed_login_count = 0,
+          locked_until = NULL,
+          last_login_at = CURRENT_TIMESTAMP,
           updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).bind(account.id).run();
+
+    const session = await createSession(db, account, request, env);
 
     return json({
       success: true,
@@ -593,7 +632,10 @@ async function route(request, env) {
     const token = bearer(request);
     if (token) {
       await db.prepare(`
-        DELETE FROM platform_sessions WHERE token_hash = ?
+        UPDATE platform_sessions
+        SET revoked_at = CURRENT_TIMESTAMP
+        WHERE token_hash = ?
+          AND revoked_at IS NULL
       `).bind(await sha256(token)).run();
     }
     return json({ success: true }, 200, headers);
@@ -690,6 +732,15 @@ async function route(request, env) {
           SET account_status = 'disabled', updated_at = CURRENT_TIMESTAMP
           WHERE vendor_id = ?
         `).bind(vendorId).run();
+
+        await db.prepare(`
+          UPDATE platform_sessions
+          SET revoked_at = CURRENT_TIMESTAMP
+          WHERE account_id IN (
+            SELECT id FROM platform_accounts WHERE vendor_id = ?
+          )
+            AND revoked_at IS NULL
+        `).bind(vendorId).run();
       }
 
       await audit(db, "vendor_updated", "vendor", vendorId, vendorId, account.id, { fields });
@@ -725,8 +776,7 @@ async function route(request, env) {
 
   if (path === "/api/products" && method === "GET") {
     if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
-
-    const { results } = await db.prepare(`
+        const { results } = await db.prepare(`
       SELECT * FROM wholesale_products
       WHERE is_active = 1
       ORDER BY product_name
@@ -734,7 +784,7 @@ async function route(request, env) {
 
     if (isAdmin) return json({ success: true, products: results }, 200, headers);
 
-    
+
     const products = [];
 
     for (const product of results) {
@@ -1174,10 +1224,10 @@ async function route(request, env) {
       )),
       db.prepare(`
         INSERT INTO vendor_audit_log (
-          vendor_id, actor_user_id, action,
+          vendor_id, actor_user_id, actor_platform_account_id, action,
           entity_type, entity_id, details_json
         )
-        VALUES (?, ?, 'wholesale_order_created',
+        VALUES (?, NULL, ?, 'wholesale_order_created',
           'wholesale_order', ?, ?)
       `).bind(
         vendorId, account.id, orderId,
@@ -1244,8 +1294,7 @@ async function route(request, env) {
     if (!allowed.includes(body?.order_status)) {
       return fail("Invalid order status.", 400, headers);
     }
-
-    await db.prepare(`
+        await db.prepare(`
       UPDATE wholesale_orders
       SET order_status = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?

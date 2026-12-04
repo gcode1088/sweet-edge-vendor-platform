@@ -1,0 +1,684 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sweet Edge | Vendor Command Center</title>
+  <style>
+    :root {
+      --ink: #24231f;
+      --muted: #858078;
+      --cream: #f7f5f0;
+      --paper: #fffefa;
+      --line: #e9e5dc;
+      --green: #344b3c;
+      --green-light: #e8eee8;
+      --orange: #c47b4a;
+      --orange-light: #f7ece3;
+      --red: #a84c43;
+      --shadow: 0 12px 35px rgba(40,35,25,.06);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--cream);
+      color: var(--ink);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    .app { display: flex; min-height: 100vh; }
+
+    aside {
+      width: 245px;
+      background: #242d26;
+      color: #fff;
+      padding: 28px 18px;
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+    }
+    .brand { padding: 4px 12px 34px; }
+    .brand-name {
+      font-family: Georgia, serif;
+      font-size: 25px;
+      letter-spacing: -.7px;
+    }
+    .brand-sub {
+      color: #b9c1b9;
+      font-size: 10px;
+      letter-spacing: 2px;
+      margin-top: 7px;
+      text-transform: uppercase;
+    }
+    .nav-label {
+      color: #9ca99e;
+      font-size: 10px;
+      letter-spacing: 1.5px;
+      text-transform: uppercase;
+      padding: 0 12px;
+      margin: 18px 0 9px;
+    }
+    .nav-item {
+      width: 100%;
+      border: 0;
+      background: transparent;
+      color: #d8ded8;
+      text-align: left;
+      padding: 12px;
+      border-radius: 8px;
+      margin: 2px 0;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .nav-item:hover, .nav-item.active {
+      background: #3b4b3e;
+      color: white;
+    }
+    .nav-icon { width: 18px; text-align: center; opacity: .9; }
+    .sidebar-bottom {
+      margin-top: auto;
+      border-top: 1px solid #465147;
+      padding: 20px 12px 0;
+      color: #c4ccc4;
+      font-size: 11px;
+      line-height: 1.7;
+    }
+
+    main { flex: 1; min-width: 0; }
+    header {
+      height: 76px;
+      background: var(--paper);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 36px;
+    }
+    .breadcrumb { color: var(--muted); font-size: 12px; }
+    .top-right { display: flex; align-items: center; gap: 18px; }
+    .environment {
+      background: #fff1d9;
+      color: #8c6428;
+      padding: 6px 10px;
+      border-radius: 20px;
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: .8px;
+    }
+    .user-chip {
+      width: 34px; height: 34px; border-radius: 50%;
+      display: grid; place-items: center;
+      background: var(--green); color: white;
+      font-size: 12px; font-weight: 700;
+    }
+
+    .content { padding: 34px 36px 60px; max-width: 1500px; margin: auto; }
+    .page-heading {
+      display: flex; justify-content: space-between;
+      align-items: flex-start; gap: 20px; margin-bottom: 28px;
+    }
+    .eyebrow {
+      text-transform: uppercase; letter-spacing: 2px;
+      color: var(--orange); font-size: 10px; font-weight: 700;
+      margin-bottom: 9px;
+    }
+    h1 {
+      font-family: Georgia, serif; font-weight: 400;
+      font-size: clamp(29px, 3vw, 39px);
+      letter-spacing: -1px; margin: 0;
+    }
+    .subtitle { color: var(--muted); font-size: 13px; margin-top: 9px; }
+    .primary-btn, .secondary-btn {
+      border: 0; border-radius: 7px; padding: 11px 16px;
+      font-size: 12px; font-weight: 650;
+    }
+    .primary-btn { background: var(--green); color: white; }
+    .primary-btn:hover { background: #263a2d; }
+    .secondary-btn {
+      color: var(--green); background: white;
+      border: 1px solid var(--line);
+    }
+    .secondary-btn:hover { background: var(--green-light); }
+
+    .stats {
+      display: grid; grid-template-columns: repeat(4, 1fr);
+      gap: 15px; margin-bottom: 25px;
+    }
+    .stat-card, .panel {
+      background: var(--paper); border: 1px solid var(--line);
+      border-radius: 11px; box-shadow: var(--shadow);
+    }
+    .stat-card { padding: 20px; }
+    .stat-label { font-size: 11px; color: var(--muted); }
+    .stat-value {
+      font-family: Georgia, serif; font-size: 30px;
+      margin: 11px 0 5px;
+    }
+    .stat-note { color: var(--muted); font-size: 10px; }
+    .dashboard-grid {
+      display: grid; grid-template-columns: 1.4fr 1fr;
+      gap: 18px;
+    }
+    .panel { padding: 22px; min-width: 0; }
+    .panel-heading {
+      display: flex; align-items: center;
+      justify-content: space-between; gap: 12px;
+      margin-bottom: 20px;
+    }
+    .panel-heading h2 {
+      font-family: Georgia, serif; font-size: 19px;
+      font-weight: 400; margin: 0;
+    }
+    .small-link {
+      border: 0; background: transparent; color: var(--green);
+      font-size: 11px; font-weight: 700;
+    }
+    .activity {
+      display: flex; align-items: center; gap: 13px;
+      padding: 13px 0; border-top: 1px solid var(--line);
+    }
+    .activity-icon {
+      width: 36px; height: 36px; border-radius: 9px;
+      background: var(--green-light); display: grid;
+      place-items: center; flex-shrink: 0;
+    }
+    .activity-main { flex: 1; min-width: 0; }
+    .activity-title { font-size: 12px; font-weight: 650; }
+    .activity-meta { font-size: 10px; color: var(--muted); margin-top: 4px; }
+    .activity-amount { font-size: 12px; font-weight: 700; }
+
+    .quick-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .quick-action {
+      text-align: left; background: #faf9f5;
+      border: 1px solid var(--line); border-radius: 8px;
+      padding: 16px 13px; color: var(--ink);
+    }
+    .quick-action:hover { border-color: #9aa998; }
+    .quick-action strong { display: block; font-size: 12px; margin: 8px 0 4px; }
+    .quick-action span { font-size: 10px; color: var(--muted); }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; min-width: 620px; }
+    th {
+      text-align: left; font-size: 10px; color: var(--muted);
+      text-transform: uppercase; letter-spacing: .8px;
+      padding: 12px 10px; border-bottom: 1px solid var(--line);
+    }
+    td {
+      padding: 15px 10px; font-size: 12px;
+      border-bottom: 1px solid #f0ede7;
+    }
+    tr:last-child td { border-bottom: 0; }
+    .vendor-name { font-weight: 700; }
+    .muted { color: var(--muted); }
+    .status {
+      display: inline-block; border-radius: 20px;
+      padding: 5px 9px; font-size: 10px; font-weight: 700;
+      background: var(--green-light); color: var(--green);
+    }
+    .status.pending { background: #fff1d9; color: #8c6428; }
+    .status.draft { background: #efede8; color: #777168; }
+    .status.overdue { background: #f8e8e5; color: var(--red); }
+    .toolbar {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 17px; flex-wrap: wrap;
+    }
+    .search {
+      width: min(300px, 100%); border: 1px solid var(--line);
+      background: white; padding: 10px 12px; border-radius: 7px;
+      outline: none; font-size: 12px;
+    }
+    .search:focus, input:focus, select:focus { border-color: #829382; outline: 2px solid #e4ebe4; }
+    .field {
+      display: flex; flex-direction: column; gap: 7px;
+      margin-bottom: 14px;
+    }
+    .field label { font-size: 11px; color: #625f57; font-weight: 650; }
+    .field input, .field select {
+      border: 1px solid var(--line); border-radius: 7px;
+      background: white; padding: 11px; width: 100%;
+      font-size: 12px; color: var(--ink);
+    }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+    .full { grid-column: 1 / -1; }
+
+    .catalog-grid {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 15px;
+    }
+    .product {
+      border: 1px solid var(--line); border-radius: 10px;
+      padding: 18px; background: white;
+    }
+    .product-tag {
+      display: inline-block; background: var(--orange-light);
+      color: #9b633f; font-size: 9px; font-weight: 700;
+      text-transform: uppercase; letter-spacing: .8px;
+      padding: 5px 8px; border-radius: 20px;
+    }
+    .product h3 { font-family: Georgia, serif; font-size: 19px; font-weight: 400; margin: 13px 0 6px; }
+    .product p { font-size: 11px; color: var(--muted); min-height: 30px; }
+    .product-bottom { display: flex; justify-content: space-between; align-items: center; margin-top: 18px; }
+    .product-price { font-size: 17px; font-weight: 700; }
+    .qty { width: 65px; border: 1px solid var(--line); border-radius: 6px; padding: 8px; }
+
+    .billing-card {
+      padding: 20px; border: 1px solid var(--line);
+      border-radius: 9px; margin-bottom: 13px;
+    }
+    .billing-card h3 { margin: 0 0 7px; font-size: 14px; }
+    .billing-card p { color: var(--muted); font-size: 11px; line-height: 1.6; }
+    .radio-row { display: flex; gap: 10px; align-items: flex-start; margin: 14px 0; font-size: 12px; }
+    .radio-row input { accent-color: var(--green); margin-top: 2px; }
+
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(20,25,20,.48);
+      display: none; align-items: center; justify-content: center;
+      padding: 20px; z-index: 10;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--paper); border-radius: 12px;
+      width: min(550px, 100%); max-height: 90vh; overflow-y: auto;
+      padding: 25px; box-shadow: 0 25px 80px rgba(0,0,0,.2);
+    }
+    .modal-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 22px; }
+    .modal-top h2 { font-family: Georgia, serif; font-weight: 400; margin: 0; font-size: 23px; }
+    .close-btn { border: 0; background: transparent; font-size: 23px; color: var(--muted); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 20px; }
+    .empty { text-align: center; padding: 35px; color: var(--muted); font-size: 12px; }
+
+    .hidden { display: none !important; }
+    @media (max-width: 950px) {
+      aside { width: 205px; }
+      .stats { grid-template-columns: repeat(2, 1fr); }
+      .catalog-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 700px) {
+      .app { display: block; }
+      aside { width: 100%; padding: 15px; }
+      .brand { padding: 5px 8px 14px; }
+      .nav-label, .sidebar-bottom { display: none; }
+      nav { display: flex; overflow-x: auto; gap: 5px; }
+      .nav-item { width: auto; white-space: nowrap; padding: 10px; }
+      header { height: 55px; padding: 0 18px; }
+      .content { padding: 25px 17px 45px; }
+      .page-heading { flex-direction: column; }
+      .dashboard-grid { grid-template-columns: 1fr; }
+      .catalog-grid { grid-template-columns: 1fr; }
+      .stats { gap: 9px; }
+      .stat-card { padding: 15px; }
+      .stat-value { font-size: 25px; }
+      .form-grid { grid-template-columns: 1fr; }
+      .full { grid-column: auto; }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <div class="brand">
+      <div class="brand-name">Sweet Edge</div>
+      <div class="brand-sub">Vendor Command Center</div>
+    </div>
+
+    <div class="nav-label">Workspace</div>
+    <nav>
+      <button class="nav-item active" data-page="dashboard"><span class="nav-icon">◫</span> Overview</button>
+      <button class="nav-item" data-page="vendors"><span class="nav-icon">♙</span> Vendors</button>
+      <button class="nav-item" data-page="catalog"><span class="nav-icon">▦</span> Wholesale Catalog</button>
+      <button class="nav-item" data-page="orders"><span class="nav-icon">▤</span> Orders</button>
+      <button class="nav-item" data-page="billing"><span class="nav-icon">＄</span> Billing & Invoices</button>
+    </nav>
+
+    <div class="nav-label">Management</div>
+    <nav>
+      <button class="nav-item" data-page="settings"><span class="nav-icon">⚙</span> Account Settings</button>
+    </nav>
+
+    <div class="sidebar-bottom">
+      <strong>Sweet Edge LLC</strong><br />
+      Admin workspace · Sandbox<br />
+      Version 0.1 · Prototype
+    </div>
+  </aside>
+
+  <main>
+    <header>
+      <div class="breadcrumb">Sweet Edge / <span id="breadcrumbPage">Overview</span></div>
+      <div class="top-right">
+        <span class="environment">SANDBOX MODE</span>
+        <div class="user-chip">SE</div>
+      </div>
+    </header>
+
+    <div class="content">
+      <section class="page" id="page-dashboard">
+        <div class="page-heading">
+          <div>
+            <div class="eyebrow">Your wholesale operation</div>
+            <h1>Good to see you.</h1>
+            <div class="subtitle">Here's what's happening across your vendor network.</div>
+          </div>
+          <button class="primary-btn" onclick="openVendorModal()">＋ Add vendor</button>
+        </div>
+
+        <div class="stats">
+          <div class="stat-card"><div class="stat-label">Active vendor accounts</div><div class="stat-value" id="statVendors">3</div><div class="stat-note">Approved accounts</div></div>
+          <div class="stat-card"><div class="stat-label">Open orders</div><div class="stat-value" id="statOrders">2</div><div class="stat-note">Awaiting fulfillment</div></div>
+          <div class="stat-card"><div class="stat-label">Pending invoices</div><div class="stat-value" id="statInvoices">2</div><div class="stat-note">Across billing workflows</div></div>
+          <div class="stat-card"><div class="stat-label">Sample wholesale sales</div><div class="stat-value">$2,480</div><div class="stat-note">Illustrative demo figure</div></div>
+        </div>
+
+        <div class="dashboard-grid">
+          <div class="panel">
+            <div class="panel-heading"><h2>Recent activity</h2><button class="small-link" onclick="navigate('orders')">View orders →</button></div>
+            <div id="activityList"></div>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h2>Quick actions</h2></div>
+            <div class="quick-actions">
+              <button class="quick-action" onclick="openVendorModal()">＋<strong>Add a vendor</strong><span>Create a new account</span></button>
+              <button class="quick-action" onclick="navigate('catalog')">▦<strong>View catalog</strong><span>Wholesale products</span></button>
+              <button class="quick-action" onclick="navigate('billing')">＄<strong>Billing settings</strong><span>Terms and payment paths</span></button>
+              <button class="quick-action" onclick="navigate('orders')">▤<strong>Review orders</strong><span>Order activity</span></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel" style="margin-top:18px">
+          <div class="panel-heading"><h2>Vendor accounts</h2><button class="small-link" onclick="navigate('vendors')">Manage all →</button></div>
+          <div class="table-wrap"><table><thead><tr><th>Vendor</th><th>Billing method</th><th>Terms</th><th>Account status</th></tr></thead><tbody id="dashboardVendors"></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="page hidden" id="page-vendors">
+        <div class="page-heading">
+          <div><div class="eyebrow">Partner network</div><h1>Vendor accounts</h1><div class="subtitle">Manage relationships, account status, and customer-specific billing.</div></div>
+          <button class="primary-btn" onclick="openVendorModal()">＋ Add vendor</button>
+        </div>
+        <div class="panel">
+          <div class="toolbar"><input class="search" id="vendorSearch" placeholder="Search vendors..." oninput="renderVendors()" /><span class="muted" id="vendorCount"></span></div>
+          <div class="table-wrap"><table><thead><tr><th>Vendor</th><th>Contact</th><th>Billing path</th><th>Terms</th><th>Status</th><th></th></tr></thead><tbody id="vendorRows"></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="page hidden" id="page-catalog">
+        <div class="page-heading">
+          <div><div class="eyebrow">Wholesale products</div><h1>Wholesale catalog</h1><div class="subtitle">Demo pricing is editable later by vendor tier and agreement.</div></div>
+          <button class="secondary-btn" onclick="alert('Product management will be connected in the next build.')">＋ Add product</button>
+        </div>
+        <div class="catalog-grid" id="catalogGrid"></div>
+        <div class="panel" style="margin-top:18px">
+          <div class="panel-heading"><h2>Bulk order builder</h2><span class="status">Demo mode</span></div>
+          <div class="toolbar">
+            <select id="orderVendor" class="search" style="width:240px"></select>
+            <span class="muted">Choose quantities, then create a draft order.</span>
+          </div>
+          <div class="table-wrap">
+            <table><thead><tr><th>Product</th><th>Wholesale unit price</th><th>Quantity</th><th>Line total</th></tr></thead><tbody id="bulkRows"></tbody></table>
+          </div>
+          <div style="display:flex;justify-content:flex-end;align-items:center;gap:18px;margin-top:20px">
+            <strong id="bulkTotal">$0.00</strong>
+            <button class="primary-btn" onclick="createBulkOrder()">Create draft order →</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="page hidden" id="page-orders">
+        <div class="page-heading"><div><div class="eyebrow">Order management</div><h1>Orders</h1><div class="subtitle">Track bulk orders from submission through fulfillment.</div></div></div>
+        <div class="panel">
+          <div class="toolbar"><input class="search" id="orderSearch" placeholder="Search orders or vendors..." oninput="renderOrders()" /></div>
+          <div class="table-wrap"><table><thead><tr><th>Order</th><th>Vendor</th><th>Date</th><th>Amount</th><th>Status</th><th>Billing</th></tr></thead><tbody id="orderRows"></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="page hidden" id="page-billing">
+        <div class="page-heading"><div><div class="eyebrow">Accounts receivable</div><h1>Billing & invoices</h1><div class="subtitle">Every vendor gets the billing process agreed to in their account.</div></div></div>
+        <div class="dashboard-grid">
+          <div class="panel">
+            <div class="panel-heading"><h2>Billing arrangements</h2></div>
+            <div class="billing-card"><h3>Customer-managed Bill.com workflow</h3><p>For customers who require invoices to be submitted through their own Bill.com/AP process. Submission instructions and payment terms are stored per vendor.</p><span class="status">Invoice submission</span></div>
+            <div class="billing-card"><h3>Sweet Edge Square upfront payment</h3><p>For customers who agree to pay upfront through Sweet Edge's Square checkout. Payment status is recorded against the order.</p><span class="status">Upfront payment</span></div>
+            <p class="muted" style="font-size:10px;line-height:1.6">These are separate workflows. The portal does not assume every customer uses both, and this prototype does not connect to either provider yet.</p>
+          </div>
+          <div class="panel">
+            <div class="panel-heading"><h2>Invoice overview</h2></div>
+            <div id="invoiceList"></div>
+          </div>
+        </div>
+        <div class="panel" style="margin-top:18px">
+          <div class="panel-heading"><h2>Vendor billing configuration</h2></div>
+          <div class="table-wrap"><table><thead><tr><th>Vendor</th><th>Billing method</th><th>Terms</th><th>Billing contact</th><th></th></tr></thead><tbody id="billingRows"></tbody></table></div>
+        </div>
+      </section>
+
+      <section class="page hidden" id="page-settings">
+        <div class="page-heading"><div><div class="eyebrow">Workspace controls</div><h1>Account settings</h1><div class="subtitle">Admin workspace and platform configuration.</div></div></div>
+        <div class="panel">
+          <h2 style="font-family:Georgia,serif;font-weight:400">Sweet Edge Vendor Platform</h2>
+          <p class="muted" style="font-size:12px;line-height:1.7">This is the first interactive frontend prototype. Vendor and order data currently lives in this browser session only. The next stage connects the dashboard to the Sandbox D1 database and adds authentication and role-based access.</p>
+          <div class="billing-card"><h3>Environment</h3><p>Sandbox / Test data only</p><span class="status">No live payments</span></div>
+          <div class="billing-card"><h3>Payment integrations</h3><p>Square and customer-managed Bill.com workflows are planned as separate integrations. No credentials or payment actions are active in this prototype.</p></div>
+          <div class="billing-card"><h3>Admin access</h3><p>Admin workspace intended for Sweet Edge ownership and authorized team members.</p></div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="modal-backdrop" id="vendorModal" onclick="if(event.target===this)closeVendorModal()">
+  <div class="modal">
+    <div class="modal-top"><h2 id="modalTitle">Add vendor account</h2><button class="close-btn" onclick="closeVendorModal()">×</button></div>
+    <form id="vendorForm">
+      <input type="hidden" id="vendorId" />
+      <div class="form-grid">
+        <div class="field full"><label>Business name</label><input id="businessName" required placeholder="e.g. Old Farm Winery" /></div>
+        <div class="field"><label>Contact name</label><input id="contactName" placeholder="Full name" /></div>
+        <div class="field"><label>Contact email</label><input id="contactEmail" type="email" placeholder="name@business.com" /></div>
+        <div class="field"><label>Billing method</label><select id="billingMethod"><option value="bill">Customer-managed Bill.com</option><option value="square">Sweet Edge Square upfront</option></select></div>
+        <div class="field"><label>Payment terms</label><select id="terms"><option value="Due on receipt">Due on receipt</option><option value="Net 15">Net 15</option><option value="Net 30">Net 30</option><option value="Net 45">Net 45</option><option value="Custom">Custom agreement</option></select></div>
+        <div class="field full"><label>Billing submission instructions / notes</label><input id="billingNotes" placeholder="Portal, email, invoice reference, or other instructions" /></div>
+        <div class="field"><label>Account status</label><select id="vendorStatus"><option value="Active">Active</option><option value="Pending">Pending approval</option><option value="Inactive">Inactive</option></select></div>
+      </div>
+      <div class="modal-actions"><button type="button" class="secondary-btn" onclick="closeVendorModal()">Cancel</button><button class="primary-btn" type="submit">Save vendor</button></div>
+    </form>
+  </div>
+</div>
+
+<script>
+  // DEMO DATA — replace with D1-backed API data in the next stage.
+  let vendors = [
+    {id:1,name:"Old Farm Winery",contact:"Morgan Lee",email:"morgan@oldfarm.example",billing:"bill",terms:"Net 30",notes:"Submit invoices through customer's Bill.com AP workflow.",status:"Active"},
+    {id:2,name:"Paradise Springs Winery",contact:"Taylor James",email:"taylor@paradisesprings.example",billing:"square",terms:"Due on receipt",notes:"Square upfront payment.",status:"Active"},
+    {id:3,name:"Diamond Farms",contact:"Jordan Smith",email:"jordan@diamondfarms.example",billing:"bill",terms:"Custom",notes:"Confirm invoice submission process with AP contact.",status:"Pending"}
+  ];
+
+  const products = [
+    {id:1,name:"Classic Charcuterie Box",category:"Everyday",description:"A balanced assortment of cheeses, meats and accompaniments.",price:18.00},
+    {id:2,name:"Premium Charcuterie Box",category:"Premium",description:"An elevated assortment for a more substantial spread.",price:23.00},
+    {id:3,name:"Lux Charcuterie Box",category:"Signature",description:"A premium presentation with a curated selection.",price:32.00},
+    {id:4,name:"Grazing Tray",category:"Events",description:"A shareable tray for meetings, tastings and gatherings.",price:68.00},
+    {id:5,name:"Seasonal Snack Box",category:"Seasonal",description:"A rotating selection built around seasonal ingredients.",price:16.00},
+    {id:6,name:"PAWcuterie Box",category:"Specialty",description:"A pet-friendly event offering. Ingredients require review.",price:14.00}
+  ];
+
+  let orders = [
+    {id:"SE-1001",vendor:1,date:"2026-12-01",amount:540,status:"Processing",billing:"Bill.com"},
+    {id:"SE-1002",vendor:2,date:"2026-12-02",amount:320,status:"Awaiting payment",billing:"Square"},
+    {id:"SE-1003",vendor:1,date:"2026-11-26",amount:760,status:"Fulfilled",billing:"Bill.com"}
+  ];
+
+  let invoices = [
+    {id:"INV-1001",vendor:1,amount:540,status:"Submitted"},
+    {id:"INV-1002",vendor:2,amount:320,status:"Awaiting payment"},
+    {id:"INV-1003",vendor:1,amount:760,status:"Paid"}
+  ];
+
+  const money = n => "$" + Number(n).toFixed(2);
+  const vendorName = id => vendors.find(v => v.id === Number(id))?.name || "Unknown vendor";
+  const billingName = v => v.billing === "bill" ? "Bill.com workflow" : "Square upfront";
+  const statusClass = s => {
+    if (/pending|awaiting/i.test(s)) return "pending";
+    if (/draft/i.test(s)) return "draft";
+    if (/overdue/i.test(s)) return "overdue";
+    return "";
+  };
+
+  function navigate(page) {
+    document.querySelectorAll(".page").forEach(el => el.classList.add("hidden"));
+    document.getElementById("page-" + page).classList.remove("hidden");
+    document.querySelectorAll(".nav-item").forEach(el => el.classList.toggle("active", el.dataset.page === page));
+    const labels = {dashboard:"Overview",vendors:"Vendors",catalog:"Wholesale Catalog",orders:"Orders",billing:"Billing & Invoices",settings:"Account Settings"};
+    document.getElementById("breadcrumbPage").textContent = labels[page];
+    renderAll();
+  }
+
+  document.querySelectorAll(".nav-item").forEach(btn => btn.addEventListener("click", () => navigate(btn.dataset.page)));
+
+  function openVendorModal(id = null) {
+    const vendor = vendors.find(v => v.id === id);
+    document.getElementById("vendorForm").reset();
+    document.getElementById("vendorId").value = vendor?.id || "";
+    document.getElementById("modalTitle").textContent = vendor ? "Edit vendor account" : "Add vendor account";
+    if (vendor) {
+      document.getElementById("businessName").value = vendor.name;
+      document.getElementById("contactName").value = vendor.contact;
+      document.getElementById("contactEmail").value = vendor.email;
+      document.getElementById("billingMethod").value = vendor.billing;
+      document.getElementById("terms").value = vendor.terms;
+      document.getElementById("billingNotes").value = vendor.notes;
+      document.getElementById("vendorStatus").value = vendor.status;
+    }
+    document.getElementById("vendorModal").classList.add("open");
+  }
+  function closeVendorModal() { document.getElementById("vendorModal").classList.remove("open"); }
+
+  document.getElementById("vendorForm").addEventListener("submit", e => {
+    e.preventDefault();
+    const id = Number(document.getElementById("vendorId").value);
+    const record = {
+      id: id || Math.max(0, ...vendors.map(v => v.id)) + 1,
+      name: document.getElementById("businessName").value.trim(),
+      contact: document.getElementById("contactName").value.trim(),
+      email: document.getElementById("contactEmail").value.trim(),
+      billing: document.getElementById("billingMethod").value,
+      terms: document.getElementById("terms").value,
+      notes: document.getElementById("billingNotes").value.trim(),
+      status: document.getElementById("vendorStatus").value
+    };
+    if (id) vendors = vendors.map(v => v.id === id ? record : v);
+    else vendors.push(record);
+    closeVendorModal();
+    renderAll();
+  });
+
+  function renderVendors() {
+    const q = (document.getElementById("vendorSearch")?.value || "").toLowerCase();
+    const filtered = vendors.filter(v => [v.name,v.contact,v.email].join(" ").toLowerCase().includes(q));
+    document.getElementById("vendorCount").textContent = filtered.length + " accounts";
+    document.getElementById("vendorRows").innerHTML = filtered.map(v => `
+      <tr>
+        <td><span class="vendor-name">${v.name}</span></td>
+        <td>${v.contact || "—"}<br><span class="muted">${v.email || ""}</span></td>
+        <td>${billingName(v)}</td><td>${v.terms}</td>
+        <td><span class="status ${statusClass(v.status)}">${v.status}</span></td>
+        <td><button class="small-link" onclick="openVendorModal(${v.id})">Edit</button></td>
+      </tr>`).join("") || `<tr><td colspan="6" class="empty">No matching vendor accounts.</td></tr>`;
+  }
+
+  function renderDashboard() {
+    document.getElementById("statVendors").textContent = vendors.filter(v => v.status === "Active").length;
+    document.getElementById("statOrders").textContent = orders.filter(o => !/fulfilled/i.test(o.status)).length;
+    document.getElementById("statInvoices").textContent = invoices.filter(i => !/paid/i.test(i.status)).length;
+    document.getElementById("dashboardVendors").innerHTML = vendors.slice(0,5).map(v => `
+      <tr><td class="vendor-name">${v.name}</td><td>${billingName(v)}</td><td>${v.terms}</td><td><span class="status ${statusClass(v.status)}">${v.status}</span></td></tr>`).join("");
+    document.getElementById("activityList").innerHTML = orders.slice(0,4).map(o => `
+      <div class="activity">
+        <div class="activity-icon">▤</div>
+        <div class="activity-main"><div class="activity-title">${o.id} · ${vendorName(o.vendor)}</div><div class="activity-meta">${o.date} · ${o.status}</div></div>
+        <div class="activity-amount">${money(o.amount)}</div>
+      </div>`).join("");
+  }
+
+  function renderCatalog() {
+    document.getElementById("catalogGrid").innerHTML = products.map(p => `
+      <div class="product">
+        <span class="product-tag">${p.category}</span>
+        <h3>${p.name}</h3><p>${p.description}</p>
+        <div class="product-bottom"><span class="product-price">${money(p.price)}</span><span class="muted" style="font-size:10px">Demo wholesale price</span></div>
+      </div>`).join("");
+    const select = document.getElementById("orderVendor");
+    const previous = select.value;
+    select.innerHTML = vendors.map(v => `<option value="${v.id}">${v.name}</option>`).join("");
+    if (vendors.some(v => String(v.id) === previous)) select.value = previous;
+    document.getElementById("bulkRows").innerHTML = products.map(p => `
+      <tr><td>${p.name}</td><td>${money(p.price)}</td><td><input class="qty" type="number" min="0" max="999" value="0" data-product="${p.id}" onchange="updateBulkTotal()" /></td><td id="line-${p.id}">${money(0)}</td></tr>`).join("");
+    updateBulkTotal();
+  }
+
+  function updateBulkTotal() {
+    let total = 0;
+    products.forEach(p => {
+      const qty = Number(document.querySelector(`[data-product="${p.id}"]`)?.value || 0);
+      const line = qty * p.price;
+      total += line;
+      const cell = document.getElementById("line-" + p.id);
+      if (cell) cell.textContent = money(line);
+    });
+    document.getElementById("bulkTotal").textContent = money(total);
+  }
+
+  function createBulkOrder() {
+    const vendorId = Number(document.getElementById("orderVendor").value);
+    const items = products.map(p => ({
+      product:p.name,
+      quantity:Number(document.querySelector(`[data-product="${p.id}"]`)?.value || 0),
+      price:p.price
+    })).filter(i => i.quantity > 0);
+    const total = items.reduce((sum,i) => sum + i.quantity * i.price,0);
+    if (!vendorId) return alert("Add a vendor account first.");
+    if (!items.length) return alert("Choose at least one product quantity.");
+    const id = "SE-" + (1000 + orders.length + 1);
+    orders.unshift({id,vendor:vendorId,date:new Date().toISOString().slice(0,10),amount:total,status:"Draft",billing:vendors.find(v=>v.id===vendorId).billing==="bill"?"Bill.com":"Square"});
+    alert(`Draft ${id} created for ${vendorName(vendorId)}. Total: ${money(total)}. No payment has been taken.`);
+    products.forEach(p => { const input = document.querySelector(`[data-product="${p.id}"]`); if(input) input.value = 0; });
+    updateBulkTotal();
+    renderAll();
+    navigate("orders");
+  }
+
+  function renderOrders() {
+    const q = (document.getElementById("orderSearch")?.value || "").toLowerCase();
+    const filtered = orders.filter(o => [o.id,vendorName(o.vendor),o.status,o.billing].join(" ").toLowerCase().includes(q));
+    document.getElementById("orderRows").innerHTML = filtered.map(o => `
+      <tr><td class="vendor-name">${o.id}</td><td>${vendorName(o.vendor)}</td><td>${o.date}</td><td>${money(o.amount)}</td><td><span class="status ${statusClass(o.status)}">${o.status}</span></td><td>${o.billing}</td></tr>`).join("") || `<tr><td colspan="6" class="empty">No matching orders.</td></tr>`;
+  }
+
+  function renderBilling() {
+    document.getElementById("invoiceList").innerHTML = invoices.map(i => `
+      <div class="activity">
+        <div class="activity-icon">＄</div>
+        <div class="activity-main"><div class="activity-title">${i.id} · ${vendorName(i.vendor)}</div><div class="activity-meta">${i.status}</div></div>
+        <div class="activity-amount">${money(i.amount)}</div>
+      </div>`).join("");
+    document.getElementById("billingRows").innerHTML = vendors.map(v => `
+      <tr><td class="vendor-name">${v.name}</td><td>${billingName(v)}</td><td>${v.terms}</td><td>${v.email || "—"}</td><td><button class="small-link" onclick="openVendorModal(${v.id})">Edit</button></td></tr>`).join("");
+  }
+
+  function renderAll() {
+    renderDashboard();
+    renderVendors();
+    renderCatalog();
+    renderOrders();
+    renderBilling();
+  }
+
+  renderAll();
+</script>
+</body>
+</html>

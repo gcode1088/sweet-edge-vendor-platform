@@ -1,0 +1,76 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sweet Edge | Vendor Portal</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body class="auth-page">
+  <main class="auth-shell">
+    <section class="auth-brand">
+      <div class="brand-mark">SE</div>
+      <p class="eyebrow">SWEET EDGE WHOLESALE</p>
+      <h1>Good food.<br>Better partnerships.</h1>
+      <p>Manage wholesale orders, pricing, and account details in one place.</p>
+    </section>
+
+    <section class="auth-card">
+      <p class="eyebrow">PARTNER ACCESS</p>
+      <h2>Welcome back.</h2>
+      <p class="muted">Sign in to your Sweet Edge account.</p>
+
+      <form id="loginForm" class="stack">
+        <label>Email address
+          <input type="email" id="email" autocomplete="username" required>
+        </label>
+        <label>Password
+          <input type="password" id="password" autocomplete="current-password" required>
+        </label>
+        <button class="button primary" type="submit">Sign in</button>
+        <p id="loginMessage" class="form-message" role="status"></p>
+      </form>
+
+      <div class="auth-footer">
+        New wholesale partner?
+        <a href="/register.html">Request an account</a>
+      </div>
+    </section>
+  </main>
+
+  <script src="/js/api.js"></script>
+  <script>
+    const form = document.getElementById("loginForm");
+    const message = document.getElementById("loginMessage");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      message.textContent = "Signing in…";
+      message.className = "form-message";
+
+      try {
+        const result = await SweetEdgeAPI.login(
+          document.getElementById("email").value,
+          document.getElementById("password").value
+        );
+
+        location.href = result.account.role === "platform_admin"
+          ? "/admin.html"
+          : "/vendor.html";
+      } catch (error) {
+        message.textContent = error.message;
+        message.className = "form-message error";
+      }
+    });
+
+    if (SweetEdgeAPI.token()) {
+      SweetEdgeAPI.me().then(({ account }) => {
+        location.href = account.role === "platform_admin"
+          ? "/admin.html"
+          : "/vendor.html";
+      }).catch(() => {});
+    }
+  </script>
+</body>
+</html>

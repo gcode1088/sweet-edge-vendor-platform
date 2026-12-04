@@ -6,7 +6,7 @@ const CORS_HEADERS_BASE = {
 
 const SESSION_HOURS_DEFAULT = 24;
 const ADMIN_SESSION_HOURS = 4;
-const PBKDF2_ITERATIONS = 210000;
+const PBKDF2_ITERATIONS = 100000;
 
 function corsHeaders(request, env) {
   const origin = request.headers.get("Origin");

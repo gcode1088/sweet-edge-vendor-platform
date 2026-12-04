@@ -562,7 +562,7 @@ async function route(request, env) {
       return fail("Email or password is incorrect, or the account is not active.", 401, headers);
     }
 
-    const session = await createSession(db, account.id, env);
+    const session = await createSession(db, account, request, env);
 
     await db.prepare(`
       UPDATE platform_accounts

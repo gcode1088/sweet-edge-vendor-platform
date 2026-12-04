@@ -1,7 +1,7 @@
 
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -48,9 +48,9 @@ function isAuthorized(request, env) {
 
   if (!token) return false;
 
-  const supplied = request.headers.get("Authorization") || "";
-
-  return supplied === `Bearer ${token}`;
+  return (
+    request.headers.get("Authorization") === `Bearer ${token}`
+  );
 }
 
 async function audit(
@@ -62,8 +62,14 @@ async function audit(
   details = {}
 ) {
   await db.prepare(`
-    INSERT INTO vendor_audit_log
-      (vendor_id, actor_user_id, action, entity_type, entity_id, details_json)
+    INSERT INTO vendor_audit_log (
+      vendor_id,
+      actor_user_id,
+      action,
+      entity_type,
+      entity_id,
+      details_json
+    )
     VALUES (?, NULL, ?, ?, ?, ?)
   `).bind(
     vendorId,
@@ -73,6 +79,113 @@ async function audit(
     JSON.stringify(details)
   ).run();
 }
+
+function validMoney(value) {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+function validQuantity(value) {
+  return Number.isInteger(value) && value >= 1;
+}
+
+async function getVendor(db, vendorId) {
+  return db.prepare(`
+    SELECT id, business_name, account_status
+    FROM vendors
+    WHERE id = ?
+  `).bind(vendorId).first();
+}
+
+// ----------------------------------------------------------
+// PRICING HELPERS
+// ----------------------------------------------------------
+
+async function getVendorProductPricing(db, vendorId, productId) {
+  const basePrice = await db.prepare(`
+    SELECT
+      unit_price_cents,
+      minimum_quantity
+    FROM vendor_product_prices
+    WHERE vendor_id = ?
+      AND product_id = ?
+  `).bind(vendorId, productId).first();
+
+  const tiers = await db.prepare(`
+    SELECT
+      minimum_quantity,
+      unit_price_cents
+    FROM vendor_product_price_tiers
+    WHERE vendor_id = ?
+      AND product_id = ?
+    ORDER BY minimum_quantity ASC
+  `).bind(vendorId, productId).all();
+
+  return {
+    basePrice,
+    tiers: tiers.results || [],
+  };
+}
+
+async function resolveVendorPrice(
+  db,
+  vendorId,
+  product,
+  quantity
+) {
+  const pricing = await getVendorProductPricing(
+    db,
+    vendorId,
+    product.id
+  );
+
+  const minimumQuantity =
+    pricing.basePrice?.minimum_quantity ??
+    product.minimum_quantity;
+
+  if (quantity < minimumQuantity) {
+    throw new Error(
+      `${product.product_name} requires a minimum quantity of ${minimumQuantity}`
+    );
+  }
+
+  // The highest eligible quantity tier takes priority.
+  const eligibleTiers = pricing.tiers.filter(
+    (tier) => quantity >= tier.minimum_quantity
+  );
+
+  if (eligibleTiers.length > 0) {
+    const selectedTier = eligibleTiers[
+      eligibleTiers.length - 1
+    ];
+
+    return {
+      unit_price_cents: selectedTier.unit_price_cents,
+      minimum_quantity: minimumQuantity,
+      pricing_source: "volume_tier",
+      tier_minimum_quantity: selectedTier.minimum_quantity,
+    };
+  }
+
+  if (pricing.basePrice) {
+    return {
+      unit_price_cents: pricing.basePrice.unit_price_cents,
+      minimum_quantity: minimumQuantity,
+      pricing_source: "vendor_negotiated",
+      tier_minimum_quantity: null,
+    };
+  }
+
+  return {
+    unit_price_cents: product.unit_price_cents,
+    minimum_quantity: product.minimum_quantity,
+    pricing_source: "standard_wholesale",
+    tier_minimum_quantity: null,
+  };
+}
+
+// ----------------------------------------------------------
+// MAIN REQUEST HANDLER
+// ----------------------------------------------------------
 
 async function handleRequest(request, env) {
   const url = new URL(request.url);
@@ -92,9 +205,9 @@ async function handleRequest(request, env) {
 
   const db = env.DB;
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // PUBLIC HEALTH CHECK
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
   if (method === "GET" && path === "/api/health") {
     try {
@@ -118,12 +231,15 @@ async function handleRequest(request, env) {
 
   // All other routes require the server-side admin token.
   if (!isAuthorized(request, env)) {
-    return error("Unauthorized. Valid admin token required.", 401);
+    return error(
+      "Unauthorized. Valid admin token required.",
+      401
+    );
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // VENDORS
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
   if (path === "/api/vendors" && method === "GET") {
     const { results } = await db.prepare(`
@@ -187,18 +303,356 @@ async function handleRequest(request, env) {
 
       return json({ success: true, vendor }, 201);
     } catch (err) {
-      return error(err.message || "Could not create vendor", 400);
+      return error(
+        err.message || "Could not create vendor",
+        400
+      );
     }
   }
 
-  const vendorMatch = path.match(/^\/api\/vendors\/([^/]+)$/);
+  // --------------------------------------------------------
+  // VENDOR-SPECIFIC PRICING
+  // --------------------------------------------------------
+
+  // Get all product prices and volume tiers for one vendor.
+  const vendorPricesMatch = path.match(
+    /^\/api\/vendors\/([^/]+)\/prices$/
+  );
+
+  if (vendorPricesMatch && method === "GET") {
+    const vendorId = vendorPricesMatch[1];
+
+    const vendor = await getVendor(db, vendorId);
+
+    if (!vendor) {
+      return error("Vendor not found", 404);
+    }
+
+    const { results } = await db.prepare(`
+      SELECT
+        p.id AS product_id,
+        p.product_name,
+        p.sku,
+        p.unit_price_cents AS standard_price_cents,
+        p.minimum_quantity AS standard_minimum_quantity,
+        p.is_active,
+        vp.unit_price_cents AS vendor_price_cents,
+        vp.minimum_quantity AS vendor_minimum_quantity
+      FROM wholesale_products p
+      LEFT JOIN vendor_product_prices vp
+        ON vp.product_id = p.id
+        AND vp.vendor_id = ?
+      ORDER BY p.product_name
+    `).bind(vendorId).all();
+
+    const tiers = await db.prepare(`
+      SELECT
+        product_id,
+        minimum_quantity,
+        unit_price_cents
+      FROM vendor_product_price_tiers
+      WHERE vendor_id = ?
+      ORDER BY product_id, minimum_quantity
+    `).bind(vendorId).all();
+
+    const tierMap = {};
+
+    for (const tier of tiers.results || []) {
+      if (!tierMap[tier.product_id]) {
+        tierMap[tier.product_id] = [];
+      }
+
+      tierMap[tier.product_id].push(tier);
+    }
+
+    const products = results.map((product) => ({
+      ...product,
+      volume_tiers: tierMap[product.product_id] || [],
+    }));
+
+    return json({
+      success: true,
+      vendor,
+      products,
+    });
+  }
+
+  // Set or update a vendor's base price for one product.
+  const vendorProductPriceMatch = path.match(
+    /^\/api\/vendors\/([^/]+)\/prices\/([^/]+)$/
+  );
+
+  if (vendorProductPriceMatch && method === "PUT") {
+    const vendorId = vendorProductPriceMatch[1];
+    const productId = vendorProductPriceMatch[2];
+    const body = await readJson(request);
+
+    if (!validMoney(body?.unit_price_cents)) {
+      return error(
+        "unit_price_cents must be a nonnegative integer"
+      );
+    }
+
+    if (
+      body.minimum_quantity !== undefined &&
+      body.minimum_quantity !== null &&
+      !validQuantity(body.minimum_quantity)
+    ) {
+      return error(
+        "minimum_quantity must be a positive integer or null"
+      );
+    }
+
+    const vendor = await getVendor(db, vendorId);
+
+    if (!vendor) {
+      return error("Vendor not found", 404);
+    }
+
+    const product = await db.prepare(`
+      SELECT id
+      FROM wholesale_products
+      WHERE id = ?
+    `).bind(productId).first();
+
+    if (!product) {
+      return error("Product not found", 404);
+    }
+
+    const id = makeId("vprice");
+
+    try {
+      await db.prepare(`
+        INSERT INTO vendor_product_prices (
+          id,
+          vendor_id,
+          product_id,
+          unit_price_cents,
+          minimum_quantity
+        )
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(vendor_id, product_id)
+        DO UPDATE SET
+          unit_price_cents = excluded.unit_price_cents,
+          minimum_quantity = excluded.minimum_quantity,
+          updated_at = CURRENT_TIMESTAMP
+      `).bind(
+        id,
+        vendorId,
+        productId,
+        body.unit_price_cents,
+        body.minimum_quantity ?? null
+      ).run();
+
+      await audit(
+        db,
+        "vendor_product_price_updated",
+        "vendor_product_price",
+        productId,
+        vendorId,
+        {
+          unit_price_cents: body.unit_price_cents,
+          minimum_quantity: body.minimum_quantity ?? null,
+        }
+      );
+
+      const saved = await db.prepare(`
+        SELECT *
+        FROM vendor_product_prices
+        WHERE vendor_id = ?
+          AND product_id = ?
+      `).bind(vendorId, productId).first();
+
+      return json({
+        success: true,
+        pricing: saved,
+      });
+    } catch (err) {
+      return error(
+        err.message || "Could not save vendor pricing",
+        400
+      );
+    }
+  }
+
+  // Delete a negotiated base price.
+  // Standard wholesale pricing becomes the fallback.
+  if (vendorProductPriceMatch && method === "DELETE") {
+    const vendorId = vendorProductPriceMatch[1];
+    const productId = vendorProductPriceMatch[2];
+
+    const result = await db.prepare(`
+      DELETE FROM vendor_product_prices
+      WHERE vendor_id = ?
+        AND product_id = ?
+    `).bind(vendorId, productId).run();
+
+    await audit(
+      db,
+      "vendor_product_price_removed",
+      "vendor_product_price",
+      productId,
+      vendorId
+    );
+
+    return json({
+      success: true,
+      deleted: result.meta?.changes > 0,
+      message: "Vendor base price removed.",
+    });
+  }
+
+  // --------------------------------------------------------
+  // VOLUME PRICE TIERS
+  // --------------------------------------------------------
+
+  const vendorTiersMatch = path.match(
+    /^\/api\/vendors\/([^/]+)\/prices\/([^/]+)\/tiers$/
+  );
+
+  if (vendorTiersMatch && method === "GET") {
+    const vendorId = vendorTiersMatch[1];
+    const productId = vendorTiersMatch[2];
+
+    const { results } = await db.prepare(`
+      SELECT *
+      FROM vendor_product_price_tiers
+      WHERE vendor_id = ?
+        AND product_id = ?
+      ORDER BY minimum_quantity ASC
+    `).bind(vendorId, productId).all();
+
+    return json({
+      success: true,
+      tiers: results,
+    });
+  }
+
+  // Replace all volume tiers for a vendor/product.
+  // Send an empty tiers array to remove all tiers.
+  if (vendorTiersMatch && method === "PUT") {
+    const vendorId = vendorTiersMatch[1];
+    const productId = vendorTiersMatch[2];
+    const body = await readJson(request);
+
+    if (!Array.isArray(body?.tiers)) {
+      return error("A tiers array is required");
+    }
+
+    const vendor = await getVendor(db, vendorId);
+
+    if (!vendor) {
+      return error("Vendor not found", 404);
+    }
+
+    const product = await db.prepare(`
+      SELECT id
+      FROM wholesale_products
+      WHERE id = ?
+    `).bind(productId).first();
+
+    if (!product) {
+      return error("Product not found", 404);
+    }
+
+    const seenQuantities = new Set();
+
+    for (const tier of body.tiers) {
+      if (
+        !validQuantity(tier.minimum_quantity) ||
+        !validMoney(tier.unit_price_cents)
+      ) {
+        return error(
+          "Every tier requires a positive integer minimum_quantity and nonnegative integer unit_price_cents"
+        );
+      }
+
+      if (seenQuantities.has(tier.minimum_quantity)) {
+        return error(
+          "Each tier must have a unique minimum_quantity"
+        );
+      }
+
+      seenQuantities.add(tier.minimum_quantity);
+    }
+
+    const statements = [
+      db.prepare(`
+        DELETE FROM vendor_product_price_tiers
+        WHERE vendor_id = ?
+          AND product_id = ?
+      `).bind(vendorId, productId),
+
+      ...body.tiers.map((tier) =>
+        db.prepare(`
+          INSERT INTO vendor_product_price_tiers (
+            id,
+            vendor_id,
+            product_id,
+            minimum_quantity,
+            unit_price_cents
+          )
+          VALUES (?, ?, ?, ?, ?)
+        `).bind(
+          makeId("tier"),
+          vendorId,
+          productId,
+          tier.minimum_quantity,
+          tier.unit_price_cents
+        )
+      ),
+    ];
+
+    try {
+      await db.batch(statements);
+
+      await audit(
+        db,
+        "vendor_volume_tiers_updated",
+        "vendor_product_price_tiers",
+        productId,
+        vendorId,
+        { tier_count: body.tiers.length }
+      );
+
+      const { results } = await db.prepare(`
+        SELECT *
+        FROM vendor_product_price_tiers
+        WHERE vendor_id = ?
+          AND product_id = ?
+        ORDER BY minimum_quantity ASC
+      `).bind(vendorId, productId).all();
+
+      return json({
+        success: true,
+        tiers: results,
+      });
+    } catch (err) {
+      return error(
+        err.message || "Could not update volume tiers",
+        400
+      );
+    }
+  }
+
+  // --------------------------------------------------------
+  // INDIVIDUAL VENDOR DETAILS
+  // --------------------------------------------------------
+
+  const vendorMatch = path.match(
+    /^\/api\/vendors\/([^/]+)$/
+  );
 
   if (vendorMatch && method === "GET") {
-    const vendor = await db.prepare(
-      "SELECT * FROM vendors WHERE id = ?"
-    ).bind(vendorMatch[1]).first();
+    const vendor = await db.prepare(`
+      SELECT *
+      FROM vendors
+      WHERE id = ?
+    `).bind(vendorMatch[1]).first();
 
-    if (!vendor) return error("Vendor not found", 404);
+    if (!vendor) {
+      return error("Vendor not found", 404);
+    }
 
     return json({ success: true, vendor });
   }
@@ -228,8 +682,9 @@ async function handleRequest(request, env) {
       "notes",
     ];
 
-    const fields = Object.keys(body)
-      .filter((key) => allowed.includes(key));
+    const fields = Object.keys(body).filter(
+      (key) => allowed.includes(key)
+    );
 
     if (!fields.length) {
       return error("No valid update fields supplied");
@@ -257,24 +712,32 @@ async function handleRequest(request, env) {
         { fields }
       );
 
-      const vendor = await db.prepare(
-        "SELECT * FROM vendors WHERE id = ?"
-      ).bind(id).first();
+      const vendor = await db.prepare(`
+        SELECT *
+        FROM vendors
+        WHERE id = ?
+      `).bind(id).first();
 
-      if (!vendor) return error("Vendor not found", 404);
+      if (!vendor) {
+        return error("Vendor not found", 404);
+      }
 
       return json({ success: true, vendor });
     } catch (err) {
-      return error(err.message || "Could not update vendor", 400);
+      return error(
+        err.message || "Could not update vendor",
+        400
+      );
     }
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // WHOLESALE PRODUCTS
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
   if (path === "/api/products" && method === "GET") {
-    const activeOnly = url.searchParams.get("active") !== "false";
+    const activeOnly =
+      url.searchParams.get("active") !== "false";
 
     const query = activeOnly
       ? `
@@ -291,7 +754,10 @@ async function handleRequest(request, env) {
 
     const { results } = await db.prepare(query).all();
 
-    return json({ success: true, products: results });
+    return json({
+      success: true,
+      products: results,
+    });
   }
 
   if (path === "/api/products" && method === "POST") {
@@ -299,21 +765,19 @@ async function handleRequest(request, env) {
 
     if (
       !body?.product_name ||
-      !Number.isInteger(body.unit_price_cents)
+      !validMoney(body.unit_price_cents)
     ) {
       return error(
-        "product_name and integer unit_price_cents are required"
+        "product_name and nonnegative integer unit_price_cents are required"
       );
-    }
-
-    if (body.unit_price_cents < 0) {
-      return error("unit_price_cents cannot be negative");
     }
 
     const minimum = Number(body.minimum_quantity ?? 1);
 
-    if (!Number.isInteger(minimum) || minimum < 1) {
-      return error("minimum_quantity must be a positive integer");
+    if (!validQuantity(minimum)) {
+      return error(
+        "minimum_quantity must be a positive integer"
+      );
     }
 
     const id = makeId("product");
@@ -321,8 +785,13 @@ async function handleRequest(request, env) {
     try {
       await db.prepare(`
         INSERT INTO wholesale_products (
-          id, product_name, description, sku,
-          unit_price_cents, minimum_quantity, is_active
+          id,
+          product_name,
+          description,
+          sku,
+          unit_price_cents,
+          minimum_quantity,
+          is_active
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).bind(
@@ -344,17 +813,24 @@ async function handleRequest(request, env) {
         { product_name: body.product_name }
       );
 
-      const product = await db.prepare(
-        "SELECT * FROM wholesale_products WHERE id = ?"
-      ).bind(id).first();
+      const product = await db.prepare(`
+        SELECT *
+        FROM wholesale_products
+        WHERE id = ?
+      `).bind(id).first();
 
       return json({ success: true, product }, 201);
     } catch (err) {
-      return error(err.message || "Could not create product", 400);
+      return error(
+        err.message || "Could not create product",
+        400
+      );
     }
   }
 
-  const productMatch = path.match(/^\/api\/products\/([^/]+)$/);
+  const productMatch = path.match(
+    /^\/api\/products\/([^/]+)$/
+  );
 
   if (productMatch && method === "PATCH") {
     const id = productMatch[1];
@@ -369,8 +845,9 @@ async function handleRequest(request, env) {
       "is_active",
     ];
 
-    const fields = Object.keys(body || {})
-      .filter((key) => allowed.includes(key));
+    const fields = Object.keys(body || {}).filter(
+      (key) => allowed.includes(key)
+    );
 
     if (!fields.length) {
       return error("No valid update fields supplied");
@@ -378,8 +855,7 @@ async function handleRequest(request, env) {
 
     if (
       body.unit_price_cents !== undefined &&
-      (!Number.isInteger(body.unit_price_cents) ||
-        body.unit_price_cents < 0)
+      !validMoney(body.unit_price_cents)
     ) {
       return error(
         "unit_price_cents must be a nonnegative integer"
@@ -388,8 +864,7 @@ async function handleRequest(request, env) {
 
     if (
       body.minimum_quantity !== undefined &&
-      (!Number.isInteger(body.minimum_quantity) ||
-        body.minimum_quantity < 1)
+      !validQuantity(body.minimum_quantity)
     ) {
       return error(
         "minimum_quantity must be a positive integer"
@@ -413,11 +888,15 @@ async function handleRequest(request, env) {
         WHERE id = ?
       `).bind(...values, id).run();
 
-      const product = await db.prepare(
-        "SELECT * FROM wholesale_products WHERE id = ?"
-      ).bind(id).first();
+      const product = await db.prepare(`
+        SELECT *
+        FROM wholesale_products
+        WHERE id = ?
+      `).bind(id).first();
 
-      if (!product) return error("Product not found", 404);
+      if (!product) {
+        return error("Product not found", 404);
+      }
 
       await audit(
         db,
@@ -428,15 +907,20 @@ async function handleRequest(request, env) {
 
       return json({ success: true, product });
     } catch (err) {
-      return error(err.message || "Could not update product", 400);
+      return error(
+        err.message || "Could not update product",
+        400
+      );
     }
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // VENDOR BILLING PROFILES
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
-  const billingMatch = path.match(/^\/api\/billing\/([^/]+)$/);
+  const billingMatch = path.match(
+    /^\/api\/billing\/([^/]+)$/
+  );
 
   if (billingMatch && method === "GET") {
     const profile = await db.prepare(`
@@ -449,7 +933,10 @@ async function handleRequest(request, env) {
       return error("Billing profile not found", 404);
     }
 
-    return json({ success: true, billing: profile });
+    return json({
+      success: true,
+      billing: profile,
+    });
   }
 
   if (
@@ -460,7 +947,9 @@ async function handleRequest(request, env) {
     const body = await readJson(request);
 
     if (!["billcom", "square"].includes(body?.billing_method)) {
-      return error("billing_method must be billcom or square");
+      return error(
+        "billing_method must be billcom or square"
+      );
     }
 
     if (
@@ -470,19 +959,23 @@ async function handleRequest(request, env) {
       return error("Custom payment_terms are required");
     }
 
-    const vendor = await db.prepare(
-      "SELECT id FROM vendors WHERE id = ?"
-    ).bind(vendorId).first();
+    const vendor = await getVendor(db, vendorId);
 
-    if (!vendor) return error("Vendor not found", 404);
+    if (!vendor) {
+      return error("Vendor not found", 404);
+    }
 
     const id = makeId("billing");
 
     try {
       await db.prepare(`
         INSERT INTO vendor_billing_profiles (
-          id, vendor_id, billing_method, payment_terms,
-          billing_contact_name, billing_contact_email,
+          id,
+          vendor_id,
+          billing_method,
+          payment_terms,
+          billing_contact_name,
+          billing_contact_email,
           billcom_submission_instructions
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -522,7 +1015,10 @@ async function handleRequest(request, env) {
         WHERE vendor_id = ?
       `).bind(vendorId).first();
 
-      return json({ success: true, billing: profile });
+      return json({
+        success: true,
+        billing: profile,
+      });
     } catch (err) {
       return error(
         err.message || "Could not save billing profile",
@@ -531,9 +1027,9 @@ async function handleRequest(request, env) {
     }
   }
 
-  // ----------------------------------------------------------
-  // WHOLESALE ORDERS - HISTORY
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
+  // WHOLESALE ORDER HISTORY
+  // --------------------------------------------------------
 
   if (path === "/api/orders" && method === "GET") {
     const vendorId = url.searchParams.get("vendor_id");
@@ -553,12 +1049,15 @@ async function handleRequest(request, env) {
 
     const { results } = await query.all();
 
-    return json({ success: true, orders: results });
+    return json({
+      success: true,
+      orders: results,
+    });
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // CREATE WHOLESALE ORDER
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
   if (path === "/api/orders" && method === "POST") {
     const body = await readJson(request);
@@ -576,7 +1075,8 @@ async function handleRequest(request, env) {
     const vendor = await db.prepare(`
       SELECT id
       FROM vendors
-      WHERE id = ? AND account_status = 'active'
+      WHERE id = ?
+        AND account_status = 'active'
     `).bind(body.vendor_id).first();
 
     if (!vendor) {
@@ -603,8 +1103,7 @@ async function handleRequest(request, env) {
 
       if (
         !item.product_id ||
-        !Number.isInteger(quantity) ||
-        quantity < 1
+        !validQuantity(quantity)
       ) {
         return error(
           "Each item requires product_id and a positive integer quantity"
@@ -618,23 +1117,31 @@ async function handleRequest(request, env) {
           unit_price_cents,
           minimum_quantity
         FROM wholesale_products
-        WHERE id = ? AND is_active = 1
+        WHERE id = ?
+          AND is_active = 1
       `).bind(item.product_id).first();
 
       if (!product) {
         return error(
-          `Product not available: ${item.product_id}`,
-          400
+          `Product not available: ${item.product_id}`
         );
       }
 
-      if (quantity < product.minimum_quantity) {
-        return error(
-          `${product.product_name} requires a minimum quantity of ${product.minimum_quantity}`
+      let resolved;
+
+      try {
+        resolved = await resolveVendorPrice(
+          db,
+          body.vendor_id,
+          product,
+          quantity
         );
+      } catch (err) {
+        return error(err.message);
       }
 
-      const lineTotal = product.unit_price_cents * quantity;
+      const lineTotal =
+        resolved.unit_price_cents * quantity;
 
       if (!Number.isSafeInteger(lineTotal)) {
         return error("Order line total is too large");
@@ -649,9 +1156,12 @@ async function handleRequest(request, env) {
       normalizedItems.push({
         product_id: product.id,
         product_name: product.product_name,
-        unit_price_cents: product.unit_price_cents,
+        unit_price_cents: resolved.unit_price_cents,
         quantity,
         line_total_cents: lineTotal,
+        pricing_source: resolved.pricing_source,
+        tier_minimum_quantity:
+          resolved.tier_minimum_quantity,
       });
     }
 
@@ -661,9 +1171,15 @@ async function handleRequest(request, env) {
     const statements = [
       db.prepare(`
         INSERT INTO wholesale_orders (
-          id, order_number, vendor_id, order_status,
-          billing_method, payment_terms,
-          subtotal_cents, total_cents, vendor_notes
+          id,
+          order_number,
+          vendor_id,
+          order_status,
+          billing_method,
+          payment_terms,
+          subtotal_cents,
+          total_cents,
+          vendor_notes
         )
         VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?)
       `).bind(
@@ -680,8 +1196,13 @@ async function handleRequest(request, env) {
       ...normalizedItems.map((item) =>
         db.prepare(`
           INSERT INTO wholesale_order_items (
-            id, wholesale_order_id, product_id, product_name,
-            unit_price_cents, quantity, line_total_cents
+            id,
+            wholesale_order_id,
+            product_id,
+            product_name,
+            unit_price_cents,
+            quantity,
+            line_total_cents
           )
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).bind(
@@ -697,17 +1218,29 @@ async function handleRequest(request, env) {
 
       db.prepare(`
         INSERT INTO vendor_audit_log (
-          vendor_id, actor_user_id, action, entity_type,
-          entity_id, details_json
+          vendor_id,
+          actor_user_id,
+          action,
+          entity_type,
+          entity_id,
+          details_json
         )
-        VALUES (?, NULL, 'wholesale_order_created',
-          'wholesale_order', ?, ?)
+        VALUES (
+          ?, NULL, 'wholesale_order_created',
+          'wholesale_order', ?, ?
+        )
       `).bind(
         body.vendor_id,
         orderId,
         JSON.stringify({
           order_number: orderNumber,
           total_cents: subtotal,
+          pricing: normalizedItems.map((item) => ({
+            product_id: item.product_id,
+            pricing_source: item.pricing_source,
+            tier_minimum_quantity:
+              item.tier_minimum_quantity,
+          })),
         })
       ),
     ];
@@ -721,7 +1254,7 @@ async function handleRequest(request, env) {
         WHERE id = ?
       `).bind(orderId).first();
 
-      const { results: items } = await db.prepare(`
+      const { results: savedItems } = await db.prepare(`
         SELECT *
         FROM wholesale_order_items
         WHERE wholesale_order_id = ?
@@ -730,7 +1263,14 @@ async function handleRequest(request, env) {
       return json({
         success: true,
         order,
-        items,
+        items: savedItems,
+        pricing: normalizedItems.map((item) => ({
+          product_id: item.product_id,
+          product_name: item.product_name,
+          pricing_source: item.pricing_source,
+          tier_minimum_quantity:
+            item.tier_minimum_quantity,
+        })),
         message:
           "Order recorded successfully. No payment has been collected.",
       }, 201);
@@ -742,11 +1282,13 @@ async function handleRequest(request, env) {
     }
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // SINGLE ORDER DETAILS
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
-  const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
+  const orderMatch = path.match(
+    /^\/api\/orders\/([^/]+)$/
+  );
 
   if (orderMatch && method === "GET") {
     const order = await db.prepare(`
@@ -755,7 +1297,9 @@ async function handleRequest(request, env) {
       WHERE id = ?
     `).bind(orderMatch[1]).first();
 
-    if (!order) return error("Order not found", 404);
+    if (!order) {
+      return error("Order not found", 404);
+    }
 
     const { results: items } = await db.prepare(`
       SELECT *
@@ -770,9 +1314,9 @@ async function handleRequest(request, env) {
     });
   }
 
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
   // INVOICE HISTORY
-  // ----------------------------------------------------------
+  // --------------------------------------------------------
 
   if (path === "/api/invoices" && method === "GET") {
     const vendorId = url.searchParams.get("vendor_id");
@@ -792,18 +1336,28 @@ async function handleRequest(request, env) {
 
     const { results } = await query.all();
 
-    return json({ success: true, invoices: results });
+    return json({
+      success: true,
+      invoices: results,
+    });
   }
 
   return error("Route not found", 404);
 }
+
+// ----------------------------------------------------------
+// WORKER ENTRY POINT
+// ----------------------------------------------------------
 
 export default {
   async fetch(request, env) {
     try {
       return await handleRequest(request, env);
     } catch (err) {
-      console.error("Sweet Edge Vendor API error:", err);
+      console.error(
+        "Sweet Edge Vendor API error:",
+        err
+      );
 
       return error("Internal server error", 500);
     }

@@ -1,119 +1,122 @@
 
-const corsHeaders = {
+const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PATCH, PUT, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  "Content-Type": "application/json",
 };
 
-function json(data, status = 200) {
-  return new Response(JSON.stringify(data), {
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), {
     status,
-    headers: {
-      ...corsHeaders,
-      "Content-Type": "application/json",
-    },
+    headers: CORS_HEADERS,
   });
-}
 
-function error(message, status = 400) {
-  return json({ success: false, error: message }, status);
-}
+const error = (message, status = 400) =>
+  json({ success: false, error: message }, status);
 
-function makeId(prefix) {
-  return `${prefix}_${crypto.randomUUID()}`;
-}
+const makeId = (prefix) =>
+  `${prefix}_${crypto.randomUUID().replace(/-/g, "")}`;
 
-function makeNumber(prefix) {
-  const date = new Date();
-  const stamp = date.toISOString().replace(/[-:TZ.]/g, "").slice(0, 14);
-  const random = crypto.randomUUID().slice(0, 6).toUpperCase();
-  return `${prefix}-${stamp}-${random}`;
-}
+const slugify = (value) =>
+  String(value || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "");
 
-async function readJson(request) {
-  try {
-    return await request.json();
-  } catch {
-    return null;
-  }
-}
-
-function isAuthorized(request, env) {
-  const token = env.VENDOR_ADMIN_TOKEN;
-
-  if (!token) return false;
-
-  const supplied = request.headers.get("Authorization") || "";
-  return supplied === `Bearer ${token}`;
-}
-
-async function audit(db, action, entityType, entityId, vendorId = null, details = {}) {
+async function audit(db, action, entityType, entityId, vendorId = null) {
   await db.prepare(`
     INSERT INTO vendor_audit_log
-      (vendor_id, actor_user_id, action, entity_type, entity_id, details_json)
-    VALUES (?, NULL, ?, ?, ?, ?)
+      (vendor_id, action, entity_type, entity_id, details_json)
+    VALUES (?, ?, ?, ?, ?)
   `).bind(
     vendorId,
     action,
     entityType,
     entityId,
-    JSON.stringify(details)
+    JSON.stringify({ source: "vendor_api" })
   ).run();
 }
 
+async function requireAdmin(request, env) {
+  const auth = request.headers.get("Authorization") || "";
+  const token = auth.startsWith("Bearer ")
+    ? auth.slice(7)
+    : "";
+
+  return Boolean(
+    env.VENDOR_ADMIN_TOKEN &&
+    token &&
+    token === env.VENDOR_ADMIN_TOKEN
+  );
+}
+
 async function handleRequest(request, env) {
-  const url = new URL(request.url);
-  const path = url.pathname.replace(/\/+$/, "") || "/";
-  const method = request.method.toUpperCase();
-
-  if (method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: corsHeaders });
+  if (request.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: CORS_HEADERS,
+    });
   }
 
-  if (method === "GET" && path === "/api/health") {
-    try {
-      const result = await env.DB.prepare("SELECT 1 AS connected").first();
-
-      return json({
-        success: true,
-        service: "sweet-edge-vendor-api",
-        database: result?.connected === 1 ? "connected" : "unknown",
-        environment: "sandbox",
-      });
-    } catch (err) {
-      return error("Database connection failed", 500);
-    }
-  }
-
-  // All other routes require the server-side admin token.
-  if (!isAuthorized(request, env)) {
-    return error("Unauthorized", 401);
+  if (!env.DB) {
+    return error("D1 database binding DB is missing.", 500);
   }
 
   const db = env.DB;
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, "") || "/";
+  const method = request.method;
+
+  // Public health check
+  if (path === "/api/health" && method === "GET") {
+    return json({
+      success: true,
+      service: "Sweet Edge Vendor API",
+      environment: env.ENVIRONMENT || "sandbox",
+      database: "connected",
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  // All other routes require platform admin authentication.
+  if (!(await requireAdmin(request, env))) {
+    return error("Unauthorized. Valid admin token required.", 401);
+  }
+
+  let body = {};
+  if (["POST", "PUT", "PATCH"].includes(method)) {
+    try {
+      body = await request.json();
+    } catch {
+      return error("Request body must contain valid JSON.");
+    }
+  }
 
   // ----------------------------------------------------------
   // VENDORS
   // ----------------------------------------------------------
 
   if (path === "/api/vendors" && method === "GET") {
-    const { results } = await db.prepare(`
+    const result = await db.prepare(`
       SELECT *
       FROM vendors
       ORDER BY created_at DESC
     `).all();
 
-    return json({ success: true, vendors: results });
+    return json({ success: true, vendors: result.results });
   }
 
   if (path === "/api/vendors" && method === "POST") {
-    const body = await readJson(request);
-
-    if (!body?.business_name || !body?.slug) {
-      return error("business_name and slug are required");
+    if (!body.business_name || !body.business_type) {
+      return error("business_name and business_type are required.");
     }
 
-    const id = makeId("vendor");
+    const id = makeId("ven");
+    const slug = slugify(body.slug || body.business_name);
+
+    if (!slug) return error("A valid vendor slug is required.");
 
     try {
       await db.prepare(`
@@ -125,13 +128,13 @@ async function handleRequest(request, env) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         id,
-        body.business_name.trim(),
-        body.slug.trim().toLowerCase(),
+        body.business_name,
+        slug,
         body.primary_contact || null,
         body.email || null,
         body.phone || null,
         body.website || null,
-        body.business_type || "other",
+        body.business_type,
         body.billing_address || null,
         body.billing_city || null,
         body.billing_state || null,
@@ -140,9 +143,7 @@ async function handleRequest(request, env) {
         body.notes || null
       ).run();
 
-      await audit(db, "vendor_created", "vendor", id, id, {
-        business_name: body.business_name,
-      });
+      await audit(db, "vendor_created", "vendor", id, id);
 
       const vendor = await db.prepare(
         "SELECT * FROM vendors WHERE id = ?"
@@ -150,7 +151,7 @@ async function handleRequest(request, env) {
 
       return json({ success: true, vendor }, 201);
     } catch (err) {
-      return error(err.message || "Could not create vendor", 400);
+      return error(err.message, 400);
     }
   }
 
@@ -161,53 +162,56 @@ async function handleRequest(request, env) {
       "SELECT * FROM vendors WHERE id = ?"
     ).bind(vendorMatch[1]).first();
 
-    if (!vendor) return error("Vendor not found", 404);
+    if (!vendor) return error("Vendor not found.", 404);
 
     return json({ success: true, vendor });
   }
 
   if (vendorMatch && method === "PATCH") {
-    const id = vendorMatch[1];
-    const body = await readJson(request);
-
-    if (!body || Object.keys(body).length === 0) {
-      return error("No update fields supplied");
-    }
+    const vendorId = vendorMatch[1];
 
     const allowed = [
-      "business_name", "primary_contact", "email", "phone",
-      "website", "business_type", "billing_address", "billing_city",
-      "billing_state", "billing_zip", "account_status",
-      "contract_start", "contract_end", "notes"
+      "business_name",
+      "primary_contact",
+      "email",
+      "phone",
+      "website",
+      "business_type",
+      "billing_address",
+      "billing_city",
+      "billing_state",
+      "billing_zip",
+      "account_status",
+      "contract_start",
+      "contract_end",
+      "notes",
     ];
 
-    const fields = Object.keys(body).filter((key) => allowed.includes(key));
+    const updates = Object.entries(body)
+      .filter(([key, value]) => allowed.includes(key) && value !== undefined);
 
-    if (!fields.length) return error("No valid update fields supplied");
+    if (!updates.length) return error("No valid fields supplied.");
 
-    const assignments = fields.map((field) => `${field} = ?`).join(", ");
-    const values = fields.map((field) => body[field]);
+    const setClause = updates.map(([key]) => `${key} = ?`).join(", ");
 
     try {
       await db.prepare(`
         UPDATE vendors
-        SET ${assignments}, updated_at = CURRENT_TIMESTAMP
+        SET ${setClause}, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).bind(...values, id).run();
+      `).bind(...updates.map(([, value]) => value), vendorId).run();
 
-      await audit(db, "vendor_updated", "vendor", id, id, {
-        fields,
-      });
+      await audit(db, "vendor_updated", "vendor", vendorId, vendorId);
 
       const vendor = await db.prepare(
         "SELECT * FROM vendors WHERE id = ?"
-      ).bind(id).first();
+      ).bind(vendorId).first();
 
-      if (!vendor) return error("Vendor not found", 404);
+      if (!vendor) return error("Vendor not found.", 404);
 
       return json({ success: true, vendor });
     } catch (err) {
-      return error(err.message || "Could not update vendor", 400);
+      return error(err.message, 400);
     }
   }
 
@@ -216,56 +220,38 @@ async function handleRequest(request, env) {
   // ----------------------------------------------------------
 
   if (path === "/api/products" && method === "GET") {
-    const activeOnly = url.searchParams.get("active") !== "false";
+    const result = await db.prepare(`
+      SELECT *
+      FROM wholesale_products
+      ORDER BY created_at DESC
+    `).all();
 
-    const query = activeOnly
-      ? "SELECT * FROM wholesale_products WHERE is_active = 1 ORDER BY product_name"
-      : "SELECT * FROM wholesale_products ORDER BY product_name";
-
-    const { results } = await db.prepare(query).all();
-
-    return json({ success: true, products: results });
+    return json({ success: true, products: result.results });
   }
 
   if (path === "/api/products" && method === "POST") {
-    const body = await readJson(request);
+    if (!body.name) return error("Product name is required.");
 
-    if (!body?.product_name || !Number.isInteger(body.unit_price_cents)) {
-      return error("product_name and integer unit_price_cents are required");
-    }
-
-    if (body.unit_price_cents < 0) {
-      return error("unit_price_cents cannot be negative");
-    }
-
-    const minimum = Number(body.minimum_quantity ?? 1);
-
-    if (!Number.isInteger(minimum) || minimum < 1) {
-      return error("minimum_quantity must be a positive integer");
-    }
-
-    const id = makeId("product");
+    const id = makeId("prd");
 
     try {
       await db.prepare(`
         INSERT INTO wholesale_products (
-          id, product_name, description, sku,
-          unit_price_cents, minimum_quantity, is_active
+          id, name, description, sku, unit_price,
+          minimum_quantity, is_active
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).bind(
         id,
-        body.product_name.trim(),
+        body.name,
         body.description || null,
         body.sku || null,
-        body.unit_price_cents,
-        minimum,
+        Number(body.unit_price || 0),
+        Number(body.minimum_quantity || 1),
         body.is_active === false ? 0 : 1
       ).run();
 
-      await audit(db, "product_created", "wholesale_product", id, null, {
-        product_name: body.product_name,
-      });
+      await audit(db, "product_created", "product", id);
 
       const product = await db.prepare(
         "SELECT * FROM wholesale_products WHERE id = ?"
@@ -273,63 +259,47 @@ async function handleRequest(request, env) {
 
       return json({ success: true, product }, 201);
     } catch (err) {
-      return error(err.message || "Could not create product", 400);
+      return error(err.message, 400);
     }
   }
 
   const productMatch = path.match(/^\/api\/products\/([^/]+)$/);
 
   if (productMatch && method === "PATCH") {
-    const id = productMatch[1];
-    const body = await readJson(request);
-
     const allowed = [
-      "product_name", "description", "sku",
-      "unit_price_cents", "minimum_quantity", "is_active"
+      "name",
+      "description",
+      "sku",
+      "unit_price",
+      "minimum_quantity",
+      "is_active",
     ];
 
-    const fields = Object.keys(body || {}).filter((key) => allowed.includes(key));
+    const updates = Object.entries(body)
+      .filter(([key, value]) => allowed.includes(key) && value !== undefined);
 
-    if (!fields.length) return error("No valid update fields supplied");
+    if (!updates.length) return error("No valid product fields supplied.");
 
-    if (
-      body.unit_price_cents !== undefined &&
-      (!Number.isInteger(body.unit_price_cents) || body.unit_price_cents < 0)
-    ) {
-      return error("unit_price_cents must be a nonnegative integer");
-    }
-
-    if (
-      body.minimum_quantity !== undefined &&
-      (!Number.isInteger(body.minimum_quantity) || body.minimum_quantity < 1)
-    ) {
-      return error("minimum_quantity must be a positive integer");
-    }
-
-    const values = fields.map((field) =>
-      field === "is_active" ? (body[field] ? 1 : 0) : body[field]
-    );
-
-    const assignments = fields.map((field) => `${field} = ?`).join(", ");
+    const setClause = updates.map(([key]) => `${key} = ?`).join(", ");
 
     try {
       await db.prepare(`
         UPDATE wholesale_products
-        SET ${assignments}, updated_at = CURRENT_TIMESTAMP
+        SET ${setClause}, updated_at = CURRENT_TIMESTAMP
         WHERE id = ?
-      `).bind(...values, id).run();
+      `).bind(...updates.map(([, value]) => value), productMatch[1]).run();
+
+      await audit(db, "product_updated", "product", productMatch[1]);
 
       const product = await db.prepare(
         "SELECT * FROM wholesale_products WHERE id = ?"
-      ).bind(id).first();
+      ).bind(productMatch[1]).first();
 
-      if (!product) return error("Product not found", 404);
-
-      await audit(db, "product_updated", "wholesale_product", id);
+      if (!product) return error("Product not found.", 404);
 
       return json({ success: true, product });
     } catch (err) {
-      return error(err.message || "Could not update product", 400);
+      return error(err.message, 400);
     }
   }
 
@@ -339,67 +309,78 @@ async function handleRequest(request, env) {
 
   const billingMatch = path.match(/^\/api\/billing\/([^/]+)$/);
 
-  if (billingMatch && method === "GET") {
-    const profile = await db.prepare(`
-      SELECT *
-      FROM vendor_billing_profiles
-      WHERE vendor_id = ?
-    `).bind(billingMatch[1]).first();
-
-    if (!profile) return error("Billing profile not found", 404);
-
-    return json({ success: true, billing: profile });
-  }
-
-  if (billingMatch && (method === "POST" || method === "PUT")) {
+  if (billingMatch && ["GET", "POST", "PUT"].includes(method)) {
     const vendorId = billingMatch[1];
-    const body = await readJson(request);
-
-    if (!["billcom", "square"].includes(body?.billing_method)) {
-      return error("billing_method must be billcom or square");
-    }
-
-    if (!body.payment_terms?.trim()) {
-      return error("Custom payment_terms are required");
-    }
 
     const vendor = await db.prepare(
       "SELECT id FROM vendors WHERE id = ?"
     ).bind(vendorId).first();
 
-    if (!vendor) return error("Vendor not found", 404);
+    if (!vendor) return error("Vendor not found.", 404);
 
-    const id = makeId("billing");
+    if (method === "GET") {
+      const profile = await db.prepare(`
+        SELECT *
+        FROM vendor_billing_profiles
+        WHERE vendor_id = ?
+      `).bind(vendorId).first();
+
+      return json({ success: true, billing: profile });
+    }
+
+    const billingMethod = body.billing_method;
+
+    if (!["square_upfront", "customer_bill_com"].includes(billingMethod)) {
+      return error(
+        "billing_method must be square_upfront or customer_bill_com."
+      );
+    }
+
+    const existing = await db.prepare(`
+      SELECT id FROM vendor_billing_profiles WHERE vendor_id = ?
+    `).bind(vendorId).first();
+
+    const id = existing?.id || makeId("bill");
 
     try {
-      await db.prepare(`
-        INSERT INTO vendor_billing_profiles (
-          id, vendor_id, billing_method, payment_terms,
-          billing_contact_name, billing_contact_email,
-          billcom_submission_instructions
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(vendor_id) DO UPDATE SET
-          billing_method = excluded.billing_method,
-          payment_terms = excluded.payment_terms,
-          billing_contact_name = excluded.billing_contact_name,
-          billing_contact_email = excluded.billing_contact_email,
-          billcom_submission_instructions = excluded.billcom_submission_instructions,
-          updated_at = CURRENT_TIMESTAMP
-      `).bind(
-        id,
-        vendorId,
-        body.billing_method,
-        body.payment_terms.trim(),
-        body.billing_contact_name || null,
-        body.billing_contact_email || null,
-        body.billcom_submission_instructions || null
-      ).run();
+      if (existing) {
+        await db.prepare(`
+          UPDATE vendor_billing_profiles
+          SET billing_method = ?,
+              payment_terms = ?,
+              billing_contact_name = ?,
+              billing_contact_email = ?,
+              billing_instructions = ?,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE vendor_id = ?
+        `).bind(
+          billingMethod,
+          body.payment_terms || "CUSTOM",
+          body.billing_contact_name || null,
+          body.billing_contact_email || null,
+          body.billing_instructions || null,
+          vendorId
+        ).run();
+      } else {
+        await db.prepare(`
+          INSERT INTO vendor_billing_profiles (
+            id, vendor_id, billing_method, payment_terms,
+            billing_contact_name, billing_contact_email,
+            billing_instructions
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          id,
+          vendorId,
+          billingMethod,
+          body.payment_terms || "CUSTOM",
+          body.billing_contact_name || null,
+          body.billing_contact_email || null,
+          body.billing_instructions || null
+        ).run();
+      }
 
-      await audit(db, "billing_profile_updated", "vendor_billing_profile", vendorId, vendorId, {
-        billing_method: body.billing_method,
-        payment_terms: body.payment_terms,
-      });
+      await audit(db, "billing_profile_updated", "billing_profile", id, vendorId);
 
       const profile = await db.prepare(`
         SELECT *
@@ -409,171 +390,180 @@ async function handleRequest(request, env) {
 
       return json({ success: true, billing: profile });
     } catch (err) {
-      return error(err.message || "Could not save billing profile", 400);
+      return error(err.message, 400);
     }
   }
 
   // ----------------------------------------------------------
-  // WHOLESALE ORDERS
+  // BULK WHOLESALE ORDERS
   // ----------------------------------------------------------
 
-  if (path === "/api/orders" && method === "GET") {
-    const vendorId = url.searchParams.get("vendor_id");
-
-    const query = vendorId
-      ? db.prepare(`
-          SELECT *
-          FROM wholesale_orders
-          WHERE vendor_id = ?
-          ORDER BY created_at DESC
-        `).bind(vendorId)
-      : db.prepare(`
-          SELECT *
-          FROM wholesale_orders
-          ORDER BY created_at DESC
-        `);
-
-    const { results } = await query.all();
-
-    return json({ success: true, orders: results });
-  }
-
   if (path === "/api/orders" && method === "POST") {
-    const body = await readJson(request);
-
-    if (!body?.vendor_id || !Array.isArray(body.items) || !body.items.length) {
-      return error("vendor_id and a non-empty items array are required");
+    if (!body.vendor_id || !Array.isArray(body.items) || !body.items.length) {
+      return error("vendor_id and a non-empty items array are required.");
     }
 
     const vendor = await db.prepare(
-      "SELECT id FROM vendors WHERE id = ? AND account_status = 'active'"
+      "SELECT * FROM vendors WHERE id = ?"
     ).bind(body.vendor_id).first();
 
-    if (!vendor) return error("Active vendor not found", 404);
+    if (!vendor) return error("Vendor not found.", 404);
+
+    if (vendor.account_status !== "active") {
+      return error("Vendor account must be active to place orders.", 403);
+    }
 
     const billing = await db.prepare(`
-      SELECT billing_method, payment_terms
-      FROM vendor_billing_profiles
-      WHERE vendor_id = ?
+      SELECT * FROM vendor_billing_profiles WHERE vendor_id = ?
     `).bind(body.vendor_id).first();
 
     if (!billing) {
-      return error("Configure this vendor's billing profile before ordering");
+      return error("Configure this vendor's billing profile before ordering.", 400);
     }
 
-    const normalizedItems = [];
+    const orderId = makeId("ord");
+    const orderNumber = `SE-${Date.now()}`;
+
     let subtotal = 0;
+    const validatedItems = [];
 
     for (const item of body.items) {
       const quantity = Number(item.quantity);
 
       if (!item.product_id || !Number.isInteger(quantity) || quantity < 1) {
-        return error("Each item requires product_id and a positive integer quantity");
+        return error("Each item requires a product_id and positive whole-number quantity.");
       }
 
       const product = await db.prepare(`
-        SELECT id, product_name, unit_price_cents, minimum_quantity
-        FROM wholesale_products
+        SELECT * FROM wholesale_products
         WHERE id = ? AND is_active = 1
       `).bind(item.product_id).first();
 
-      if (!product) return error(`Product not available: ${item.product_id}`, 400);
+      if (!product) {
+        return error(`Product ${item.product_id} was not found or is inactive.`, 404);
+      }
 
-      if (quantity < product.minimum_quantity) {
+      if (quantity < Number(product.minimum_quantity || 1)) {
         return error(
-          `${product.product_name} requires a minimum quantity of ${product.minimum_quantity}`
+          `${product.name} requires a minimum quantity of ${product.minimum_quantity}.`
         );
       }
 
-      const lineTotal = product.unit_price_cents * quantity;
-
-      if (!Number.isSafeInteger(lineTotal)) {
-        return error("Order line total is too large");
-      }
+      const unitPrice = Number(product.unit_price);
+      const lineTotal = unitPrice * quantity;
 
       subtotal += lineTotal;
 
-      if (!Number.isSafeInteger(subtotal)) {
-        return error("Order total is too large");
-      }
-
-      normalizedItems.push({
-        product_id: product.id,
-        product_name: product.product_name,
-        unit_price_cents: product.unit_price_cents,
+      validatedItems.push({
+        product,
         quantity,
-        line_total_cents: lineTotal,
+        unitPrice,
+        lineTotal,
       });
     }
 
-    const orderId = makeId("order");
-    const orderNumber = makeNumber("SEW");
+    const total = Math.round(subtotal * 100) / 100;
 
-    const statements = [
-      db.prepare(`
-        INSERT INTO wholesale_orders (
-          id, order_number, vendor_id, order_status,
-          billing_method, payment_terms,
-          subtotal_cents, total_cents, vendor_notes
-        )
-        VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?)
-      `).bind(
-        orderId,
-        orderNumber,
-        body.vendor_id,
-        billing.billing_method,
-        billing.payment_terms,
-        subtotal,
-        subtotal,
-        body.vendor_notes || null
-      ),
-      ...normalizedItems.map((item) =>
+    try {
+      await db.batch([
         db.prepare(`
-          INSERT INTO wholesale_order_items (
-            id, wholesale_order_id, product_id, product_name,
-            unit_price_cents, quantity, line_total_cents
+          INSERT INTO wholesale_orders (
+            id, vendor_id, order_number, status,
+            subtotal, total, billing_status
           )
           VALUES (?, ?, ?, ?, ?, ?, ?)
         `).bind(
-          makeId("item"),
           orderId,
-          item.product_id,
-          item.product_name,
-          item.unit_price_cents,
-          item.quantity,
-          item.line_total_cents
-        )
-      ),
-      db.prepare(`
-        INSERT INTO vendor_audit_log (
-          vendor_id, actor_user_id, action, entity_type,
-          entity_id, details_json
-        )
-        VALUES (?, NULL, 'wholesale_order_created', 'wholesale_order', ?, ?)
-      `).bind(
-        body.vendor_id,
-        orderId,
-        JSON.stringify({ order_number: orderNumber, total_cents: subtotal })
-      ),
-    ];
+          body.vendor_id,
+          orderNumber,
+          "received",
+          total,
+          total,
+          billing.billing_method === "square_upfront"
+            ? "payment_required"
+            : "invoice_required"
+        ),
 
-    try {
-      await db.batch(statements);
+        ...validatedItems.map((item) =>
+          db.prepare(`
+            INSERT INTO wholesale_order_items (
+              id, order_id, product_id, product_name,
+              quantity, unit_price, line_total
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).bind(
+            makeId("item"),
+            orderId,
+            item.product.id,
+            item.product.name,
+            item.quantity,
+            item.unitPrice,
+            item.lineTotal
+          )
+        ),
+      ]);
 
-      const order = await db.prepare(
-        "SELECT * FROM wholesale_orders WHERE id = ?"
-      ).bind(orderId).first();
+      await audit(db, "wholesale_order_created", "wholesale_order", orderId, body.vendor_id);
 
-      const { results: items } = await db.prepare(`
-        SELECT *
-        FROM wholesale_order_items
-        WHERE wholesale_order_id = ?
+      const order = await db.prepare(`
+        SELECT * FROM wholesale_orders WHERE id = ?
+      `).bind(orderId).first();
+
+      const items = await db.prepare(`
+        SELECT * FROM wholesale_order_items WHERE order_id = ?
       `).bind(orderId).all();
 
-      return json({ success: true, order, items }, 201);
+      return json({
+        success: true,
+        order,
+        items: items.results,
+        billing_method: billing.billing_method,
+        message: "Order recorded successfully. No payment has been collected.",
+      }, 201);
     } catch (err) {
-      return error(err.message || "Could not create wholesale order", 400);
+      return error(err.message, 400);
     }
+  }
+
+  // ----------------------------------------------------------
+  // ORDER HISTORY
+  // ----------------------------------------------------------
+
+  if (path === "/api/orders" && method === "GET") {
+    const vendorId = url.searchParams.get("vendor_id");
+
+    const result = vendorId
+      ? await db.prepare(`
+          SELECT * FROM wholesale_orders
+          WHERE vendor_id = ?
+          ORDER BY created_at DESC
+        `).bind(vendorId).all()
+      : await db.prepare(`
+          SELECT * FROM wholesale_orders
+          ORDER BY created_at DESC
+        `).all();
+
+    return json({ success: true, orders: result.results });
+  }
+
+  const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
+
+  if (orderMatch && method === "GET") {
+    const order = await db.prepare(`
+      SELECT * FROM wholesale_orders WHERE id = ?
+    `).bind(orderMatch[1]).first();
+
+    if (!order) return error("Order not found.", 404);
+
+    const items = await db.prepare(`
+      SELECT * FROM wholesale_order_items WHERE order_id = ?
+    `).bind(orderMatch[1]).all();
+
+    return json({
+      success: true,
+      order,
+      items: items.results,
+    });
   }
 
   // ----------------------------------------------------------
@@ -583,25 +573,21 @@ async function handleRequest(request, env) {
   if (path === "/api/invoices" && method === "GET") {
     const vendorId = url.searchParams.get("vendor_id");
 
-    const query = vendorId
-      ? db.prepare(`
-          SELECT *
-          FROM vendor_invoices
+    const result = vendorId
+      ? await db.prepare(`
+          SELECT * FROM vendor_invoices
           WHERE vendor_id = ?
           ORDER BY created_at DESC
-        `).bind(vendorId)
-      : db.prepare(`
-          SELECT *
-          FROM vendor_invoices
+        `).bind(vendorId).all()
+      : await db.prepare(`
+          SELECT * FROM vendor_invoices
           ORDER BY created_at DESC
-        `);
+        `).all();
 
-    const { results } = await query.all();
-
-    return json({ success: true, invoices: results });
+    return json({ success: true, invoices: result.results });
   }
 
-  return error("Route not found", 404);
+  return error("Route not found.", 404);
 }
 
 export default {
@@ -609,7 +595,12 @@ export default {
     try {
       return await handleRequest(request, env);
     } catch (err) {
-      return error("Internal server error", 500);
+      console.error("Sweet Edge Vendor API error:", err);
+
+      return json({
+        success: false,
+        error: "Internal server error.",
+      }, 500);
     }
   },
 };

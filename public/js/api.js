@@ -1,6 +1,6 @@
 
 const SweetEdgeAPI = (() => {
-  const API_BASE = "https://YOUR-SANDBOX-WORKER-URL.workers.dev";
+  const API_BASE = "https://sweet-edge-vendor-api-sandbox.rdarby10.workers.dev";
   const TOKEN_KEY = "sweet_edge_vendor_session";
   const ACCOUNT_KEY = "sweet_edge_vendor_account";
 
@@ -32,7 +32,9 @@ const SweetEdgeAPI = (() => {
       ...(options.headers || {}),
     };
 
-    if (token()) headers.Authorization = `Bearer ${token()}`;
+    if (token()) {
+      headers.Authorization = `Bearer ${token()}`;
+    }
 
     const response = await fetch(`${API_BASE}${path}`, {
       ...options,
@@ -40,6 +42,7 @@ const SweetEdgeAPI = (() => {
     });
 
     let data;
+
     try {
       data = await response.json();
     } catch {
@@ -59,6 +62,7 @@ const SweetEdgeAPI = (() => {
       method: "POST",
       body: JSON.stringify({ email, password }),
     });
+
     saveSession(data);
     return data;
   }
@@ -85,10 +89,12 @@ const SweetEdgeAPI = (() => {
 
   function requireRole(roles) {
     const current = account();
+
     if (!token() || !current || !roles.includes(current.role)) {
       location.href = "/index.html";
       return false;
     }
+
     return true;
   }
 

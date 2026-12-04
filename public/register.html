@@ -1,0 +1,95 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Apply for a Wholesale Account | Sweet Edge</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body class="auth-page">
+  <main class="auth-shell single">
+    <section class="auth-card wide">
+      <a class="back-link" href="/index.html">← Back to sign in</a>
+      <p class="eyebrow">SWEET EDGE WHOLESALE</p>
+      <h1>Let's work together.</h1>
+      <p class="muted">Submit your business details to request wholesale access.</p>
+
+      <form id="registerForm" class="form-grid">
+        <label>Business name
+          <input name="business_name" required>
+        </label>
+        <label>Primary contact
+          <input name="primary_contact" required>
+        </label>
+        <label>Business email
+          <input name="email" type="email" required>
+        </label>
+        <label>Phone
+          <input name="phone" type="tel">
+        </label>
+        <label>Website
+          <input name="website" type="url" placeholder="https://">
+        </label>
+        <label>Business type
+          <select name="business_type">
+            <option value="restaurant">Restaurant</option>
+            <option value="cafe">Cafe / Coffee shop</option>
+            <option value="winery">Winery / Brewery</option>
+            <option value="retail">Retail</option>
+            <option value="catering">Catering / Events</option>
+            <option value="other" selected>Other</option>
+          </select>
+        </label>
+        <label class="full">Billing address
+          <input name="billing_address">
+        </label>
+        <label>City
+          <input name="billing_city">
+        </label>
+        <label>State
+          <input name="billing_state">
+        </label>
+        <label>ZIP code
+          <input name="billing_zip">
+        </label>
+        <label class="full">Create password
+          <input name="password" type="password" minlength="12" required>
+          <small>Use at least 12 characters.</small>
+        </label>
+        <label class="full">Anything we should know?
+          <textarea name="notes" rows="3"></textarea>
+        </label>
+        <div class="full">
+          <button class="button primary" type="submit">Submit wholesale application</button>
+          <p id="registerMessage" class="form-message" role="status"></p>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <script src="/js/api.js"></script>
+  <script>
+    const form = document.getElementById("registerForm");
+    const message = document.getElementById("registerMessage");
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const payload = Object.fromEntries(new FormData(form).entries());
+
+      message.textContent = "Submitting application…";
+      message.className = "form-message";
+
+      try {
+        const result = await SweetEdgeAPI.register(payload);
+        form.reset();
+        message.textContent = result.message;
+        message.className = "form-message success";
+      } catch (error) {
+        message.textContent = error.message;
+        message.className = "form-message error";
+      }
+    });
+  </script>
+</body>
+</html>

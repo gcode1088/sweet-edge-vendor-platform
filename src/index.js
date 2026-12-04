@@ -652,9 +652,28 @@ async function route(request, env) {
 
     if (isAdmin) return json({ success: true, products: results }, 200, headers);
 
+    
     const products = [];
+
     for (const product of results) {
-      const pricing = await getProductPrice(db, account.vendor_id, product, product.minimum_quantity);
+      const base = await db.prepare(`
+        SELECT minimum_quantity
+        FROM vendor_product_prices
+        WHERE vendor_id = ? AND product_id = ?
+      `).bind(account.vendor_id, product.id).first();
+
+      const catalogQuantity = Math.max(
+        product.minimum_quantity,
+        base?.minimum_quantity || 1
+      );
+
+      const pricing = await getProductPrice(
+        db,
+        account.vendor_id,
+        product,
+        catalogQuantity
+      );
+
       products.push({
         ...product,
         unit_price_cents: pricing.unit_price_cents,
@@ -664,6 +683,7 @@ async function route(request, env) {
     }
 
     return json({ success: true, products }, 200, headers);
+
   }
 
   if (path === "/api/products" && method === "POST") {

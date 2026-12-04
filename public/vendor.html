@@ -1,0 +1,77 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sweet Edge | Partner Portal</title>
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <a class="sidebar-brand" href="/vendor.html">
+        <span class="brand-mark small">SE</span>
+        <span>Sweet Edge<small>Partner Portal</small></span>
+      </a>
+      <nav class="side-nav">
+        <button class="nav-link active" data-view="shop">Wholesale catalog</button>
+        <button class="nav-link" data-view="orders">My orders</button>
+        <button class="nav-link" data-view="billing">Billing details</button>
+        <button class="nav-link" data-view="invoices">Invoices</button>
+      </nav>
+      <button id="vendorLogout" class="button ghost full-width">Sign out</button>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">SWEET EDGE / WHOLESALE PARTNER</p>
+          <h1 id="vendorHeading">Welcome</h1>
+        </div>
+        <div class="user-chip" id="vendorIdentity">Partner account</div>
+      </header>
+
+      <p id="vendorMessage" class="form-message" role="status"></p>
+
+      <section class="view active" id="view-shop">
+        <div class="section-heading">
+          <div><p class="eyebrow">PARTNER CATALOG</p><h2>Build your order</h2></div>
+          <div class="cart-total" id="cartTotal">$0.00</div>
+        </div>
+        <div class="catalog-layout">
+          <div class="product-grid" id="productGrid"></div>
+          <aside class="panel cart-panel">
+            <p class="eyebrow">YOUR ORDER</p>
+            <h2>Order summary</h2>
+            <div id="cartItems"><p class="muted">Your cart is empty.</p></div>
+            <label>Order notes
+              <textarea id="vendorNotes" rows="3" placeholder="Delivery requests, timing, or other details"></textarea>
+            </label>
+            <button class="button primary full-width" id="submitOrder">Submit wholesale order</button>
+            <small>Submitting an order does not collect payment. Billing follows your account terms.</small>
+          </aside>
+        </div>
+      </section>
+
+      <section class="view" id="view-orders">
+        <div class="section-heading"><div><p class="eyebrow">ORDER HISTORY</p><h2>Your orders</h2></div></div>
+        <div class="panel table-wrap" id="vendorOrders"></div>
+      </section>
+
+      <section class="view" id="view-billing">
+        <div class="section-heading"><div><p class="eyebrow">ACCOUNT SETTINGS</p><h2>Billing details</h2></div></div>
+        <div class="panel" id="billingDetails"></div>
+      </section>
+
+      <section class="view" id="view-invoices">
+        <div class="section-heading"><div><p class="eyebrow">PAYMENT RECORDS</p><h2>Invoice history</h2></div></div>
+        <div class="panel table-wrap" id="vendorInvoices"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/vendor.js"></script>
+</body>
+</html>

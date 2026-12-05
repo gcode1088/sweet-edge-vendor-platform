@@ -777,15 +777,35 @@ async function route(request, env) {
   // --------------------------------------------------------
 
   if (path === "/api/products" && method === "GET") {
-    if (!isAdmin && !isVendor) return fail("Forbidden.", 403, headers);
-        const { results } = await db.prepare(`
-      SELECT * FROM wholesale_products
-      WHERE is_active = 1
-      ORDER BY product_name
-    `).all();
+    if (!isAdmin && !isVendor) {
+      return fail("Forbidden.", 403, headers);
+    }
 
-    if (isAdmin) return json({ success: true, products: results }, 200, headers);
+    // Admins retain access to the complete active catalog.
+    if (isAdmin) {
+      const { results } = await db.prepare(`
+        SELECT *
+        FROM wholesale_products
+        WHERE is_active = 1
+        ORDER BY product_name
+      `).all();
 
+      return json({
+        success: true,
+        products: results,
+      }, 200, headers);
+    }
+
+    // Vendors only see products with an explicitly configured price.
+    const { results } = await db.prepare(`
+      SELECT p.*
+      FROM wholesale_products p
+      INNER JOIN vendor_product_prices vp
+        ON vp.product_id = p.id
+       AND vp.vendor_id = ?
+      WHERE p.is_active = 1
+      ORDER BY p.product_name
+    `).bind(account.vendor_id).all();
 
     const products = [];
 
@@ -793,12 +813,13 @@ async function route(request, env) {
       const base = await db.prepare(`
         SELECT minimum_quantity
         FROM vendor_product_prices
-        WHERE vendor_id = ? AND product_id = ?
+        WHERE vendor_id = ?
+          AND product_id = ?
       `).bind(account.vendor_id, product.id).first();
 
       const catalogQuantity = Math.max(
-        product.minimum_quantity,
-        base?.minimum_quantity || 1
+        Number(product.minimum_quantity || 1),
+        Number(base?.minimum_quantity || 1)
       );
 
       const pricing = await getProductPrice(
@@ -816,7 +837,12 @@ async function route(request, env) {
       });
     }
 
-    return json({ success: true, products }, 200, headers);
+    return json({
+      success: true,
+      products,
+    }, 200, headers);
+  }
+
 
   }
 

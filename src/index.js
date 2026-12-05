@@ -290,12 +290,21 @@ function requireRole(account, roles) {
   return Boolean(account && roles.includes(account.role));
 }
 
+
 async function getProductPrice(db, vendorId, product, quantity) {
+  // A vendor must have an explicitly configured price.
+  // Never fall back to the global wholesale price.
   const base = await db.prepare(`
     SELECT unit_price_cents, minimum_quantity
     FROM vendor_product_prices
     WHERE vendor_id = ? AND product_id = ?
   `).bind(vendorId, product.id).first();
+
+  if (!base) {
+    throw new Error(
+      `${product.product_name} is not available to this vendor.`
+    );
+  }
 
   const { results: tiers } = await db.prepare(`
     SELECT minimum_quantity, unit_price_cents
@@ -304,14 +313,15 @@ async function getProductPrice(db, vendorId, product, quantity) {
     ORDER BY minimum_quantity ASC
   `).bind(vendorId, product.id).all();
 
-  // Vendor pricing may raise the global minimum, never lower it.
   const minimum = Math.max(
     Number(product.minimum_quantity || 1),
-    Number(base?.minimum_quantity || 1)
+    Number(base.minimum_quantity || 1)
   );
 
   if (quantity < minimum) {
-    throw new Error(`${product.product_name} minimum order quantity is ${minimum}.`);
+    throw new Error(
+      `${product.product_name} minimum order quantity is ${minimum}.`
+    );
   }
 
   const eligible = (tiers || []).filter(
@@ -320,6 +330,7 @@ async function getProductPrice(db, vendorId, product, quantity) {
 
   if (eligible.length) {
     const tier = eligible[eligible.length - 1];
+
     return {
       unit_price_cents: tier.unit_price_cents,
       pricing_source: "volume_tier",
@@ -328,18 +339,9 @@ async function getProductPrice(db, vendorId, product, quantity) {
     };
   }
 
-  if (base) {
-    return {
-      unit_price_cents: base.unit_price_cents,
-      pricing_source: "vendor_negotiated",
-      minimum_quantity: minimum,
-      tier_minimum_quantity: null,
-    };
-  }
-
   return {
-    unit_price_cents: product.unit_price_cents,
-    pricing_source: "standard_wholesale",
+    unit_price_cents: base.unit_price_cents,
+    pricing_source: "vendor_negotiated",
     minimum_quantity: minimum,
     tier_minimum_quantity: null,
   };

@@ -837,16 +837,14 @@ async function route(request, env) {
       });
     }
 
-    return json({
+        return json({
       success: true,
       products,
     }, 200, headers);
   }
 
-
-  }
-
   if (path === "/api/products" && method === "POST") {
+    
     if (!isAdmin) return fail("Forbidden.", 403, headers);
 
     const body = await bodyJson(request);

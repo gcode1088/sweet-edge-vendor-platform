@@ -1307,6 +1307,7 @@ async function route(request, env) {
     return json({ success: true, orders: results }, 200, headers);
   }
 
+  
   if (path === "/api/orders" && method === "POST") {
     if (!isVendor || account.role !== "vendor_admin") {
       return fail("Only vendor administrators can submit orders.", 403, headers);
@@ -1320,27 +1321,40 @@ async function route(request, env) {
 
     const vendorId = account.vendor_id;
 
+    // Load vendor details needed for email notifications.
     const vendor = await db.prepare(`
-      SELECT id FROM vendors
+      SELECT id, business_name, email, primary_contact
+      FROM vendors
       WHERE id = ? AND account_status = 'active'
     `).bind(vendorId).first();
 
-    if (!vendor) return fail("Vendor account is not active.", 403, headers);
+    if (!vendor) {
+      return fail("Vendor account is not active.", 403, headers);
+    }
 
+    // Load billing details and the vendor's notification email.
     const billing = await db.prepare(`
-      SELECT billing_method, payment_terms
-      FROM vendor_billing_profiles WHERE vendor_id = ?
+      SELECT billing_method, payment_terms, billing_contact_email
+      FROM vendor_billing_profiles
+      WHERE vendor_id = ?
     `).bind(vendorId).first();
 
-    if (!billing) return fail("Billing profile has not been configured.", 400, headers);
+    if (!billing) {
+      return fail("Billing profile has not been configured.", 400, headers);
+    }
 
     const normalized = [];
     let subtotal = 0;
 
     for (const item of body.items) {
       const quantity = Number(item.quantity);
+
       if (!item.product_id || !validQuantity(quantity)) {
-        return fail("Each order item needs a product_id and positive integer quantity.", 400, headers);
+        return fail(
+          "Each order item needs a product_id and positive integer quantity.",
+          400,
+          headers
+        );
       }
 
       const product = await db.prepare(`
@@ -1349,20 +1363,34 @@ async function route(request, env) {
         WHERE id = ? AND is_active = 1
       `).bind(item.product_id).first();
 
-      if (!product) return fail("One of the selected products is unavailable.", 400, headers);
+      if (!product) {
+        return fail("One of the selected products is unavailable.", 400, headers);
+      }
 
       let price;
+
       try {
-        price = await getProductPrice(db, vendorId, product, quantity);
+        price = await getProductPrice(
+          db,
+          vendorId,
+          product,
+          quantity
+        );
       } catch (err) {
         return fail(err.message, 400, headers);
       }
 
       const lineTotal = price.unit_price_cents * quantity;
-      if (!Number.isSafeInteger(lineTotal)) return fail("Order line total is too large.", 400, headers);
+
+      if (!Number.isSafeInteger(lineTotal)) {
+        return fail("Order line total is too large.", 400, headers);
+      }
 
       subtotal += lineTotal;
-      if (!Number.isSafeInteger(subtotal)) return fail("Order total is too large.", 400, headers);
+
+      if (!Number.isSafeInteger(subtotal)) {
+        return fail("Order total is too large.", 400, headers);
+      }
 
       normalized.push({
         product_id: product.id,
@@ -1387,10 +1415,16 @@ async function route(request, env) {
         )
         VALUES (?, ?, ?, 'submitted', ?, ?, ?, ?, ?)
       `).bind(
-        orderId, orderNumber, vendorId,
-        billing.billing_method, billing.payment_terms,
-        subtotal, subtotal, body.vendor_notes || null
+        orderId,
+        orderNumber,
+        vendorId,
+        billing.billing_method,
+        billing.payment_terms,
+        subtotal,
+        subtotal,
+        body.vendor_notes || null
       ),
+
       ...normalized.map((item) => db.prepare(`
         INSERT INTO wholesale_order_items (
           id, wholesale_order_id, product_id, product_name,
@@ -1398,10 +1432,15 @@ async function route(request, env) {
         )
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).bind(
-        id("item"), orderId, item.product_id,
-        item.product_name, item.unit_price_cents,
-        item.quantity, item.line_total_cents
+        id("item"),
+        orderId,
+        item.product_id,
+        item.product_name,
+        item.unit_price_cents,
+        item.quantity,
+        item.line_total_cents
       )),
+
       db.prepare(`
         INSERT INTO vendor_audit_log (
           vendor_id, actor_user_id, actor_platform_account_id, action,
@@ -1410,7 +1449,9 @@ async function route(request, env) {
         VALUES (?, NULL, ?, 'wholesale_order_created',
           'wholesale_order', ?, ?)
       `).bind(
-        vendorId, account.id, orderId,
+        vendorId,
+        account.id,
+        orderId,
         JSON.stringify({
           order_number: orderNumber,
           total_cents: subtotal,
@@ -1424,25 +1465,60 @@ async function route(request, env) {
     ];
 
     try {
+      // Save the order and its items first.
       await db.batch(statements);
+
       const order = await db.prepare(`
-        SELECT * FROM wholesale_orders WHERE id = ?
+        SELECT * FROM wholesale_orders
+        WHERE id = ?
       `).bind(orderId).first();
 
       const { results: items } = await db.prepare(`
-        SELECT * FROM wholesale_order_items WHERE wholesale_order_id = ?
+        SELECT * FROM wholesale_order_items
+        WHERE wholesale_order_id = ?
       `).bind(orderId).all();
+
+      // Notifications are best-effort.
+      // An email failure must never invalidate a saved order.
+      let notifications = {
+        attempted: 0,
+        sent: 0,
+        error: null,
+      };
+
+      try {
+        notifications = await sendOrderNotifications(env, {
+          vendor,
+          billing,
+          order,
+          items,
+        });
+      } catch (emailError) {
+        console.error(
+          "Sweet Edge order notification error:",
+          emailError?.message || emailError
+        );
+
+        notifications.error = "notification_error";
+      }
 
       return json({
         success: true,
         order,
         items,
+        notifications,
         message: "Order submitted. No payment has been collected.",
       }, 201, headers);
+
     } catch (err) {
-      return fail(err.message || "Could not submit order.", 400, headers);
+      return fail(
+        err.message || "Could not submit order.",
+        400,
+        headers
+      );
     }
   }
+
 
   const orderMatch = path.match(/^\/api\/orders\/([^/]+)$/);
 

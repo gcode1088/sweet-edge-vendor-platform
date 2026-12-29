@@ -158,6 +158,75 @@ function validEmail(value) {
     /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
 }
 
+function escapeEmailHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  })[char]);
+}
+
+function formatEmailMoney(cents) {
+  return new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+  }).format(Number(cents || 0) / 100);
+}
+
+async function sendSweetEdgeEmail(env, { to, subject, html, text }) {
+  const apiKey = env.RESEND_API_KEY;
+  const from = env.EMAIL_FROM || "Sweet Edge <onboarding@resend.dev>";
+
+  if (!apiKey || !validEmail(to)) {
+    return { sent: false, reason: "email_not_configured" };
+  }
+
+  try {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from,
+        to: [to],
+        subject,
+        html,
+        text,
+      }),
+    });
+
+    if (!response.ok) {
+      console.error("Sweet Edge email provider returned:", response.status);
+      return { sent: false, reason: "provider_error" };
+    }
+
+    return { sent: true };
+  } catch (error) {
+    console.error("Sweet Edge email delivery failed:", error.message);
+    return { sent: false, reason: "delivery_error" };
+  }
+}
+
+function orderEmailItems(items) {
+  return items.map((item) => `
+    <tr>
+      <td style="padding:10px;border-bottom:1px solid #eee">
+        ${escapeEmailHtml(item.product_name)}
+      </td>
+      <td style="padding:10px;border-bottom:1px solid #eee">
+        ${Number(item.quantity)}
+      </td>
+      <td style="padding:10px;border-bottom:1px solid #eee">
+        ${formatEmailMoney(item.line_total_cents)}
+      </td>
+    </tr>
+  `).join("");
+}
+
 function validMoney(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }

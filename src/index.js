@@ -246,6 +246,7 @@ async function createSession(db, account, request, env) {
   };
 }
 
+
 async function currentAccount(request, db) {
   const token = bearer(request);
 
@@ -256,7 +257,8 @@ async function currentAccount(request, db) {
   const account = await db.prepare(`
     SELECT
       a.id,
-            a.email,
+      a.vendor_id,
+      a.email,
       a.display_name,
       a.role,
       a.account_status,
@@ -267,10 +269,10 @@ async function currentAccount(request, db) {
     FROM platform_sessions s
     JOIN platform_accounts a
       ON a.id = s.account_id
-   WHERE s.token_hash = ?
-  AND datetime(s.expires_at) > CURRENT_TIMESTAMP
-  AND s.revoked_at IS NULL
-  AND a.account_status = 'active'
+    WHERE s.token_hash = ?
+      AND s.expires_at > CURRENT_TIMESTAMP
+      AND s.revoked_at IS NULL
+      AND a.account_status = 'active'
     LIMIT 1
   `).bind(tokenHash).first();
 
@@ -285,6 +287,7 @@ async function currentAccount(request, db) {
 
   return account;
 }
+
 
 function requireRole(account, roles) {
   return Boolean(account && roles.includes(account.role));

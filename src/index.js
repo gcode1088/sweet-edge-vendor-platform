@@ -828,6 +828,65 @@ async function route(request, env) {
   const isAdmin = account.role === "platform_admin";
   const isVendor = ["vendor_admin", "vendor_staff"].includes(account.role);
 
+  
+  // --------------------------------------------------------
+  // ADMIN: TEMPORARY RESEND DELIVERY TEST
+  // Requires an authenticated platform admin session.
+  // Sends only to the configured Sweet Edge admin inbox.
+  // --------------------------------------------------------
+
+  if (path === "/api/admin/test-email" && method === "POST") {
+    if (!isAdmin) {
+      return fail("Forbidden.", 403, headers);
+    }
+
+    const recipient = env.ORDER_NOTIFICATION_EMAIL;
+
+    if (!env.RESEND_API_KEY || !validEmail(recipient)) {
+      return fail(
+        "Email provider or admin recipient is not configured.",
+        503,
+        headers
+      );
+    }
+
+    const result = await sendSweetEdgeEmail(env, {
+      to: recipient,
+      subject: "Sweet Edge — Vendor Platform Email Test",
+      html: `
+        <div style="font-family:Arial,sans-serif;color:#29251f">
+          <h2 style="color:#8a5b3d">Sweet Edge</h2>
+          <p>Your vendor platform email integration is connected.</p>
+          <p>This is a test message from the Sweet Edge sandbox.</p>
+          <p style="color:#777;font-size:12px">
+            Sweet Edge Vendor Platform
+          </p>
+        </div>
+      `,
+      text: [
+        "Sweet Edge Vendor Platform Email Test",
+        "Your email integration is connected.",
+        "This message was sent from the sandbox.",
+      ].join("\n"),
+    });
+
+    if (!result.sent) {
+      return json({
+        success: false,
+        accepted: false,
+        reason: result.reason,
+      }, 502, headers);
+    }
+
+    return json({
+      success: true,
+      accepted: true,
+      recipient,
+      message: "Resend accepted the test email.",
+    }, 200, headers);
+  }
+
+  
   // --------------------------------------------------------
   // ADMIN: VENDOR MANAGEMENT
   // --------------------------------------------------------

@@ -267,10 +267,10 @@ async function currentAccount(request, db) {
     FROM platform_sessions s
     JOIN platform_accounts a
       ON a.id = s.account_id
-    WHERE s.token_hash = ?
-      AND s.expires_at > CURRENT_TIMESTAMP
-      AND s.revoked_at IS NULL
-      AND a.account_status = 'active'
+   WHERE s.token_hash = ?
+  AND datetime(s.expires_at) > CURRENT_TIMESTAMP
+  AND s.revoked_at IS NULL
+  AND a.account_status = 'active'
     LIMIT 1
   `).bind(tokenHash).first();
 

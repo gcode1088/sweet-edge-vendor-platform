@@ -54,10 +54,31 @@
         </div>
       </section>
 
-      <section class="view" id="view-orders">
-        <div class="section-heading"><div><p class="eyebrow">ORDER HISTORY</p><h2>Your orders</h2></div></div>
-        <div class="panel table-wrap" id="vendorOrders"></div>
+      <!-- ORDER SUCCESS / CONFIRMATION -->
+      <section class="view" id="view-success">
+        <div class="panel" style="max-width:760px;margin:35px auto;padding:35px;">
+          <div style="text-align:center;margin-bottom:30px;">
+            <div style="font-size:48px;color:#344b3c;">✓</div>
+            <p class="eyebrow">SWEET EDGE WHOLESALE</p>
+            <h2 style="font-size:30px;margin:10px 0;">Order received!</h2>
+            <p class="muted">Thank you. Your wholesale order has been submitted successfully.</p>
+            <span class="status">SUBMITTED</span>
+          </div>
+
+          <div id="successOrderDetails"></div>
+
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:28px;">
+            <button class="button primary" id="successOrdersButton">
+              View my orders
+            </button>
+            <button class="button secondary" id="successShopButton">
+              Return to catalog
+            </button>
+          </div>
+        </div>
       </section>
+
+      <section class="view" id="view-orders">
 
       <section class="view" id="view-billing">
         <div class="section-heading"><div><p class="eyebrow">ACCOUNT SETTINGS</p><h2>Billing details</h2></div></div>

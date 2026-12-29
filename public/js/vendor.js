@@ -230,8 +230,9 @@
 
       await loadCatalog();
       renderCart();
-    } catch {
-      SweetEdgeAPI.logout();
+        } catch (err) {
+      console.error("VENDOR SESSION CHECK FAILED:", err.message);
+      message(`Session check failed: ${err.message}`, "error");
     }
   })();
 })();

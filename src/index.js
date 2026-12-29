@@ -309,6 +309,62 @@ async function sendOrderNotifications(env, {
   };
 }
 
+async function sendOrderStatusEmail(env, {
+  vendor,
+  order,
+  oldStatus,
+  newStatus,
+}) {
+  const recipient =
+    vendor.billing_contact_email || vendor.email || "";
+
+  if (!validEmail(recipient)) {
+    return { sent: false, reason: "vendor_email_missing" };
+  }
+
+  const statusMessages = {
+    accepted: "Your order has been accepted by Sweet Edge.",
+    preparing: "Your order is now being prepared.",
+    ready: "Your order is ready.",
+    completed: "Your order has been marked completed.",
+    cancelled: "Your order has been cancelled. Please contact Sweet Edge if you have questions.",
+  };
+
+  const message =
+    statusMessages[newStatus] ||
+    `Your order status has been updated to ${newStatus}.`;
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;color:#29251f;max-width:650px;margin:auto">
+      <h2 style="color:#8a5b3d">Sweet Edge Order Update</h2>
+      <p>Hello ${escapeEmailHtml(vendor.primary_contact || vendor.business_name)},</p>
+      <p>${escapeEmailHtml(message)}</p>
+      <p><strong>Order:</strong> ${escapeEmailHtml(order.order_number)}</p>
+      <p><strong>Previous status:</strong> ${escapeEmailHtml(oldStatus)}</p>
+      <p><strong>Current status:</strong> ${escapeEmailHtml(newStatus)}</p>
+      <p><strong>Order total:</strong> ${formatEmailMoney(order.total_cents)}</p>
+      <p style="color:#777;font-size:12px">Sweet Edge Vendor Platform</p>
+    </div>
+  `;
+
+  const text = [
+    "Sweet Edge Order Update",
+    `Hello ${vendor.primary_contact || vendor.business_name},`,
+    message,
+    `Order: ${order.order_number}`,
+    `Previous status: ${oldStatus}`,
+    `Current status: ${newStatus}`,
+    `Order total: ${formatEmailMoney(order.total_cents)}`,
+  ].join("\n");
+
+  return sendSweetEdgeEmail(env, {
+    to: recipient,
+    subject: `Sweet Edge order ${order.order_number} — ${newStatus}`,
+    html,
+    text,
+  });
+}
+
 function validMoney(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }

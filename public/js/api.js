@@ -50,7 +50,7 @@ const SweetEdgeAPI = (() => {
     }
 
     if (!response.ok || data.success === false) {
-      if (response.status === 401) clearSession();
+      //if (response.status === 401) clearSession();
       throw new Error(data.error || `Request failed (${response.status})`);
     }
 

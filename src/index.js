@@ -1656,26 +1656,109 @@ async function route(request, env) {
     return json({ success: true, order, items }, 200, headers);
   }
 
+  
   if (orderMatch && method === "PATCH") {
     if (!isAdmin) return fail("Forbidden.", 403, headers);
 
     const body = await bodyJson(request);
-    const allowed = ["draft", "submitted", "accepted", "preparing", "ready", "completed", "cancelled"];
+    const allowed = [
+      "draft",
+      "submitted",
+      "accepted",
+      "preparing",
+      "ready",
+      "completed",
+      "cancelled",
+    ];
 
     if (!allowed.includes(body?.order_status)) {
       return fail("Invalid order status.", 400, headers);
     }
-        await db.prepare(`
+
+    const order = await db.prepare(`
+      SELECT * FROM wholesale_orders WHERE id = ?
+    `).bind(orderMatch[1]).first();
+
+    if (!order) return fail("Order not found.", 404, headers);
+
+    const oldStatus = order.order_status;
+    const newStatus = body.order_status;
+
+    if (oldStatus === newStatus) {
+      return json({
+        success: true,
+        changed: false,
+        notification: "not_needed",
+      }, 200, headers);
+    }
+
+    await db.prepare(`
       UPDATE wholesale_orders
       SET order_status = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).bind(body.order_status, orderMatch[1]).run();
+    `).bind(newStatus, orderMatch[1]).run();
 
-    await audit(db, "order_status_updated", "wholesale_order", orderMatch[1], null, account.id, {
-      order_status: body.order_status,
-    });
+    await audit(
+      db,
+      "order_status_updated",
+      "wholesale_order",
+      orderMatch[1],
+      order.vendor_id,
+      account.id,
+      {
+        old_status: oldStatus,
+        new_status: newStatus,
+      }
+    );
 
-    return json({ success: true }, 200, headers);
+    let notification = {
+      sent: false,
+      reason: "not_applicable",
+    };
+
+    if (["accepted", "preparing", "ready", "completed", "cancelled"].includes(newStatus)) {
+      try {
+        const vendor = await db.prepare(`
+          SELECT
+            v.business_name,
+            v.primary_contact,
+            v.email,
+            b.billing_contact_email
+          FROM vendors v
+          LEFT JOIN vendor_billing_profiles b
+            ON b.vendor_id = v.id
+          WHERE v.id = ?
+        `).bind(order.vendor_id).first();
+
+        if (vendor) {
+          notification = await sendOrderStatusEmail(env, {
+            vendor,
+            order,
+            oldStatus,
+            newStatus,
+          });
+        } else {
+          notification = {
+            sent: false,
+            reason: "vendor_not_found",
+          };
+        }
+      } catch (error) {
+        console.error("Order status notification failed:", error.message);
+        notification = {
+          sent: false,
+          reason: "notification_error",
+        };
+      }
+    }
+
+    return json({
+      success: true,
+      changed: true,
+      old_status: oldStatus,
+      new_status: newStatus,
+      notification,
+    }, 200, headers);
   }
 
   // --------------------------------------------------------

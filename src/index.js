@@ -227,6 +227,88 @@ function orderEmailItems(items) {
   `).join("");
 }
 
+async function sendOrderNotifications(env, {
+  vendor,
+  billing,
+  order,
+  items,
+}) {
+  const adminEmail =
+    env.ORDER_NOTIFICATION_EMAIL || "sweetedgellc@gmail.com";
+
+  const vendorEmail =
+    billing?.billing_contact_email || vendor?.email || "";
+
+  const rows = orderEmailItems(items);
+
+  const html = `
+    <div style="font-family:Arial,sans-serif;color:#29251f;max-width:650px;margin:auto">
+      <h2 style="color:#8a5b3d">Sweet Edge Wholesale Order</h2>
+      <p>A new wholesale order has been submitted.</p>
+      <p><strong>Order:</strong> ${escapeEmailHtml(order.order_number)}</p>
+      <p><strong>Vendor:</strong> ${escapeEmailHtml(vendor.business_name)}</p>
+      <p><strong>Status:</strong> Submitted</p>
+      <table style="width:100%;border-collapse:collapse">
+        <thead>
+          <tr>
+            <th align="left" style="padding:10px">Product</th>
+            <th align="left" style="padding:10px">Qty</th>
+            <th align="left" style="padding:10px">Total</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <h3>Total: ${formatEmailMoney(order.total_cents)}</h3>
+      <p><strong>Billing:</strong> ${escapeEmailHtml(order.billing_method)}</p>
+      <p><strong>Terms:</strong> ${escapeEmailHtml(order.payment_terms)}</p>
+      <p><strong>Vendor notes:</strong> ${escapeEmailHtml(order.vendor_notes || "None")}</p>
+      <p style="color:#777;font-size:12px">Sweet Edge Vendor Platform</p>
+    </div>
+  `;
+
+  const plainText = [
+    "New Sweet Edge wholesale order",
+    `Order: ${order.order_number}`,
+    `Vendor: ${vendor.business_name}`,
+    `Total: ${formatEmailMoney(order.total_cents)}`,
+    `Status: Submitted`,
+  ].join("\n");
+
+  const messages = [];
+
+  if (validEmail(adminEmail)) {
+    messages.push(
+      sendSweetEdgeEmail(env, {
+        to: adminEmail,
+        subject: `New wholesale order ${order.order_number}`,
+        html,
+        text: plainText,
+      })
+    );
+  }
+
+  if (validEmail(vendorEmail)) {
+    messages.push(
+      sendSweetEdgeEmail(env, {
+        to: vendorEmail,
+        subject: `Sweet Edge order confirmation — ${order.order_number}`,
+        html,
+        text: plainText,
+      })
+    );
+  }
+
+  const results = await Promise.allSettled(messages);
+
+  return {
+    attempted: messages.length,
+    sent: results.filter(
+      (result) =>
+        result.status === "fulfilled" && result.value.sent
+    ).length,
+  };
+}
+
 function validMoney(value) {
   return Number.isSafeInteger(value) && value >= 0;
 }

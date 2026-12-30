@@ -185,6 +185,65 @@
     }
   });
 
+   function showOrderSuccess(result) {
+    const order = result.order;
+    const items = result.items || [];
+
+    const itemRows = items.map((item) => `
+      <div class="detail-row" style="padding:12px 0;border-bottom:1px solid #e9e5dc;">
+        <div>
+          <strong>${esc(item.product_name)}</strong>
+          <small style="display:block;color:#858078;">
+            ${Number(item.quantity)} × ${money(item.unit_price_cents)}
+          </small>
+        </div>
+        <strong>${money(item.line_total_cents)}</strong>
+      </div>
+    `).join("");
+
+    $("#successOrderDetails").innerHTML = `
+      <div class="billing-summary">
+        <p class="eyebrow">ORDER CONFIRMATION</p>
+        <div class="detail-row">
+          <span>Order number</span>
+          <strong>${esc(order.order_number)}</strong>
+        </div>
+        <div class="detail-row">
+          <span>Submitted</span>
+          <strong>${esc(order.created_at || "Just now")}</strong>
+        </div>
+
+        <div style="margin-top:22px;">
+          <p class="eyebrow">ORDER ITEMS</p>
+          ${itemRows}
+        </div>
+
+        <div class="detail-row" style="margin-top:18px;">
+          <span>Order total</span>
+          <strong style="font-size:22px;">${money(order.total_cents)}</strong>
+        </div>
+
+        <div class="detail-row">
+          <span>Billing method</span>
+          <strong>${esc(order.billing_method)}</strong>
+        </div>
+
+        <div class="detail-row">
+          <span>Payment terms</span>
+          <strong>${esc(order.payment_terms)}</strong>
+        </div>
+      </div>
+
+      <p class="notice" style="margin-top:20px;">
+        Your order has been received by Sweet Edge.
+        No payment has been collected at this stage.
+        Billing will follow your account agreement.
+      </p>
+    `;
+
+    showView("success");
+  }
+
   $("#submitOrder").addEventListener("click", async () => {
     if (!cart.size) return;
 
@@ -204,16 +263,31 @@
         }),
       });
 
+      if (!result.success || !result.order?.order_number) {
+        throw new Error("We couldn't confirm your order. Please check My Orders before trying again.");
+      }
+
+      // Only clear the cart after confirmed API success.
       cart.clear();
       $("#vendorNotes").value = "";
       renderCart();
-      message(`Order ${result.order.order_number} submitted successfully.`, "success");
+
+      showOrderSuccess(result);
+
     } catch (err) {
       message(err.message, "error");
     } finally {
       button.textContent = "Submit wholesale order";
       button.disabled = cart.size === 0;
     }
+  });
+
+  $("#successOrdersButton").addEventListener("click", () => {
+    showView("orders");
+  });
+
+  $("#successShopButton").addEventListener("click", () => {
+    showView("shop");
   });
 
   (async () => {

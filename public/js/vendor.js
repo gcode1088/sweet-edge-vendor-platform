@@ -225,7 +225,11 @@
 
         <div class="detail-row">
           <span>Billing method</span>
-          <strong>${esc(order.billing_method)}</strong>
+          <strong>${order.billing_method === "billcom"
+  ? "Bill.com"
+  : order.billing_method === "square"
+    ? "Square"
+    : esc(order.billing_method || "Not specified")}</strong>
         </div>
 
         <div class="detail-row">

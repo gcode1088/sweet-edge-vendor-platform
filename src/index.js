@@ -884,6 +884,259 @@ async function route(request, env) {
   const isAdmin = account.role === "platform_admin";
   const isVendor = ["vendor_admin", "vendor_staff"].includes(account.role);
 
+
+  // --------------------------------------------------------
+  // ADMIN: SYNC VENDOR PLATFORM DATA TO GOOGLE SHEETS
+  // Sandbox-only integration.
+  // --------------------------------------------------------
+
+  if (
+    path === "/api/admin/sync-google-sheets" &&
+    method === "POST"
+  ) {
+    if (!isAdmin) {
+      return fail("Forbidden.", 403, headers);
+    }
+
+    if (!env.SHEETS_WEBHOOK_URL || !env.SHEETS_SHARED_SECRET) {
+      return fail(
+        "Google Sheets integration is not configured.",
+        503,
+        headers
+      );
+    }
+
+    try {
+      const [
+        vendors,
+        vendorUsers,
+        products,
+        orders,
+        orderItems,
+        vendorPricing,
+        vendorPricingTiers,
+        invoices,
+      ] = await Promise.all([
+
+        db.prepare(`
+          SELECT
+            v.id,
+            v.business_name,
+            v.primary_contact,
+            v.email,
+            v.phone,
+            v.website,
+            v.billing_address,
+            v.billing_city,
+            v.billing_state,
+            v.billing_zip,
+            b.payment_terms,
+            v.account_status,
+            v.contract_start,
+            v.contract_end,
+            v.notes,
+            v.created_at,
+            v.updated_at
+          FROM vendors v
+          LEFT JOIN vendor_billing_profiles b
+            ON b.vendor_id = v.id
+          ORDER BY v.created_at
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            id,
+            vendor_id,
+            email,
+            display_name,
+            role,
+            account_status,
+            last_login_at,
+            created_at,
+            updated_at
+          FROM platform_accounts
+          WHERE vendor_id IS NOT NULL
+          ORDER BY created_at
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            id,
+            product_name,
+            description,
+            sku,
+            is_active,
+            created_at,
+            updated_at
+          FROM wholesale_products
+          ORDER BY product_name
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            id,
+            order_number,
+            vendor_id,
+            order_status,
+            billing_method,
+            payment_terms,
+            subtotal_cents,
+            total_cents,
+            vendor_notes,
+            created_at,
+            updated_at
+          FROM wholesale_orders
+          ORDER BY created_at
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            id,
+            wholesale_order_id,
+            product_id,
+            product_name,
+            unit_price_cents,
+            quantity,
+            line_total_cents,
+            created_at
+          FROM wholesale_order_items
+          ORDER BY created_at
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            vp.id,
+            vp.vendor_id,
+            vp.product_id,
+            p.sku,
+            p.product_name,
+            vp.unit_price_cents,
+            vp.minimum_quantity,
+            vp.created_at,
+            vp.updated_at
+          FROM vendor_product_prices vp
+          INNER JOIN wholesale_products p
+            ON p.id = vp.product_id
+          ORDER BY vp.vendor_id, p.product_name
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            vt.id,
+            vt.vendor_id,
+            vt.product_id,
+            p.sku,
+            p.product_name,
+            vt.minimum_quantity,
+            vt.unit_price_cents,
+            vt.created_at,
+            vt.updated_at
+          FROM vendor_product_price_tiers vt
+          INNER JOIN wholesale_products p
+            ON p.id = vt.product_id
+          ORDER BY vt.vendor_id, p.product_name, vt.minimum_quantity
+        `).all(),
+
+        db.prepare(`
+          SELECT
+            i.id,
+            i.invoice_number,
+            i.vendor_id,
+            i.wholesale_order_id,
+            i.billing_method,
+            o.payment_terms,
+            i.invoice_status,
+            i.amount_cents,
+            i.issued_at,
+            i.due_at,
+            i.paid_at,
+            i.external_reference,
+            i.notes,
+            i.created_at,
+            i.updated_at
+          FROM vendor_invoices i
+          LEFT JOIN wholesale_orders o
+            ON o.id = i.wholesale_order_id
+          ORDER BY i.created_at
+        `).all(),
+      ]);
+
+      const syncId = id("sheetsync");
+
+      const payload = {
+        secret: env.SHEETS_SHARED_SECRET,
+        type: "vendor_sync",
+        data: {
+          syncId,
+          vendors: vendors.results || [],
+          vendorUsers: vendorUsers.results || [],
+          products: products.results || [],
+          orders: orders.results || [],
+          orderItems: orderItems.results || [],
+          vendorPricing: vendorPricing.results || [],
+          vendorPricingTiers: vendorPricingTiers.results || [],
+          invoices: invoices.results || [],
+        },
+      };
+
+      const sheetsResponse = await fetch(
+        env.SHEETS_WEBHOOK_URL,
+        {
+          method: "POST",
+          redirect: "follow",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        }
+      );
+
+      const responseText = await sheetsResponse.text();
+
+      let sheetsResult;
+
+      try {
+        sheetsResult = JSON.parse(responseText);
+      } catch {
+        throw new Error(
+          "Google Sheets returned an unreadable response."
+        );
+      }
+
+      if (!sheetsResponse.ok || !sheetsResult.ok) {
+        console.error(
+          "Google Sheets sync rejected:",
+          sheetsResult.error || sheetsResponse.status
+        );
+
+        return fail(
+          sheetsResult.error || "Google Sheets sync failed.",
+          502,
+          headers
+        );
+      }
+
+      return json({
+        success: true,
+        message: "Vendor platform data synced to Google Sheets.",
+        syncId: sheetsResult.syncId,
+        counts: sheetsResult.counts,
+      }, 200, headers);
+
+    } catch (error) {
+      console.error(
+        "Google Sheets sync failed:",
+        error?.message || error
+      );
+
+      return fail(
+        "Could not complete Google Sheets synchronization.",
+        502,
+        headers
+      );
+    }
+  }
+
   
   // --------------------------------------------------------
   // ADMIN: VENDOR MANAGEMENT
